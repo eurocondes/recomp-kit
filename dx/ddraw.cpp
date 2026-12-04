@@ -28,6 +28,7 @@
 #include <iterator>
 #include <deque>
 #include <map>
+#include <set>
 #include <vector>
 #include <mutex>
 #include "../platform/os.h"
@@ -69,6 +70,8 @@ static const uint8_t IID_IDirectDrawSurface3_[16] =
     IID_BYTES(0xDA044E00, 0x69B2, 0x11D0, 0xA1, 0xD5, 0x00, 0xAA, 0x00, 0xB8, 0xDF, 0xBB);
 static const uint8_t IID_IDirectDrawSurface4_[16] =
     IID_BYTES(0x0B2B8630, 0xAD35, 0x11D0, 0x8E, 0xA6, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B);
+static const uint8_t IID_IDirectDrawSurface7_[16] =
+    IID_BYTES(0x06675A80, 0x3B9B, 0x11D2, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B);
 static const uint8_t IID_IDirectDrawPalette_[16] =
     IID_BYTES(0x6C14DB84, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
 static const uint8_t IID_IDirectDrawClipper_[16] =
@@ -112,8 +115,12 @@ extern "C" void ddraw_drain_present_releases() {
 // than inside the anonymous namespace, where they would become a second,
 // internal-linkage function of the same name.
 uint32_t ddraw_surface_revision(uint32_t id);
+uint32_t ddraw_surface_pixel_revision(uint32_t id);
 void ddraw_before_write(ComObj *s);
 void ddraw_after_write(ComObj *s);
+void ddraw_after_pixel_write(ComObj *s);
+void ddraw_register_live_surface(uint32_t id);
+void ddraw_forget_destroyed_surface(uint32_t id);
 uint32_t ddraw_surface_generation(uint32_t id);
 void ddraw_storage_changed(ComObj *s);
 void ddraw_preserve_before_storage_change(ComObj *s);
@@ -184,8 +191,10 @@ struct Mode {
     uint32_t w, h, bpp;
 };
 const Mode kBuiltInModes[] = {
-    {640, 480, 8},   {640, 480, 16},  {800, 600, 8},    {800, 600, 16},   {1024, 768, 8},
-    {1024, 768, 16}, {1280, 720, 16}, {1920, 1080, 16}, {2560, 1440, 16}, {3840, 2160, 16},
+    {640, 480, 8},    {640, 480, 16},   {640, 480, 32},   {800, 600, 8},
+    {800, 600, 16},   {800, 600, 32},   {1024, 768, 8},   {1024, 768, 16},
+    {1024, 768, 32},  {1280, 720, 16},  {1280, 720, 32},  {1920, 1080, 16},
+    {1920, 1080, 32}, {2560, 1440, 16}, {3840, 2160, 16},
 };
 
 std::vector<Mode> &mode_table() {
@@ -220,7 +229,7 @@ bool parse_one_mode(const char *&p, Mode *out) {
         return false;
     if (!m.w || !m.h)
         return false;
-    if (m.bpp != 8 && m.bpp != 16)
+    if (m.bpp != 8 && m.bpp != 16 && m.bpp != 32)
         return false;
     *out = m;
     return true;
@@ -365,7 +374,7 @@ void write_pixel_format(uint32_t addr, const ComObj *s) {
         wr32(addr + DDPF_OFF_dwFlags, DDPF_RGB | DDPF_PALETTEINDEXED8);
         wr32(addr + DDPF_OFF_dwRGBBitCount, 8);
     } else {
-        wr32(addr + DDPF_OFF_dwFlags, DDPF_RGB);
+        wr32(addr + DDPF_OFF_dwFlags, DDPF_RGB | (s->amask ? DDPF_ALPHAPIXELS : 0u));
         wr32(addr + DDPF_OFF_dwRGBBitCount, s->bpp);
         wr32(addr + DDPF_OFF_dwRBitMask, s->rmask);
         wr32(addr + DDPF_OFF_dwGBitMask, s->gmask);
@@ -402,6 +411,19 @@ void fill_desc(uint32_t addr, const ComObj *s, bool v2, uint32_t lpsurface) {
         flags |= DDSD_CKDESTBLT;
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_lo, s->ckey_dst_lo);
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_hi, s->ckey_dst_hi);
+    }
+    if (s->caps & DDSCAPS_TEXTURE) {
+        uint32_t mips = 1;
+        for (uint32_t id = s->back_obj; id;) {
+            const ComObj *b = com_get(id);
+            if (!b)
+                break;
+            ++mips;
+            id = b->back_obj;
+        }
+        wr32(addr + DDSD_OFF_dwMipMapCount, mips);
+        if (s->caps & 0x00400000u /* DDSCAPS_MIPMAP */)
+            flags |= 0x00020000u /* DDSD_MIPMAPCOUNT */;
     }
     wr32(addr + DDSD_OFF_dwFlags, flags);
     wr32(addr + desc_caps_off(), s->caps); // DDSCAPS2's upper dwords stay zero
@@ -471,6 +493,26 @@ void surface_destroy(ComObj *s) {
         if (cl)
             com_release(cl);
     }
+    if (s->owner_dd) {
+        if (ComObj *dd = com_get(s->owner_dd)) {
+            auto &vec = dd->surfaces;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i] == s->id) {
+                    vec[i] = vec.back();
+                    vec.pop_back();
+                    break;
+                }
+            }
+        }
+    }
+    ddraw_forget_destroyed_surface(s->id);
+}
+
+ComObj *new_surface() {
+    ComObj *s = com_new(K_SURFACE);
+    if (s)
+        ddraw_register_live_surface(s->id);
+    return s;
 }
 
 // The largest surface edge this accepts. DirectDraw has no such limit, but a
@@ -788,7 +830,7 @@ ComObj *surface_arg(X86 *c, int i) {
 // Whether `this` is one of the DDSURFACEDESC2-era interfaces.
 bool this_is_v2_iface(X86 *c) {
     ComIface f = com_iface_of(arg(c, 0));
-    return f == IF_DDSURFACE4 || f == IF_DIRECTDRAW4;
+    return f == IF_DDSURFACE4 || f == IF_DIRECTDRAW4 || f == IF_DDSURFACE7 || f == IF_DIRECTDRAW7;
 }
 
 } // namespace
@@ -810,22 +852,24 @@ const ComObj *ddraw_effective_palette(const ComObj *s) {
 // against zero IDirect3DTexture2::Load. A texture written only by blit was
 // therefore uploaded once, empty, at GetHandle and never again, which draws as
 // untextured geometry rather than as anything obviously broken.
-void surface_pixels_changed(ComObj *s) {
+extern "C" void recycle_legacy_frame_on_present();
+
+void surface_pixels_changed(ComObj *s, bool skip_present = false) {
     if (!s)
         return;
     // The content is now different from whatever any record referred to.
-    ddraw_after_write(s);
-    if (s->is_primary) {
+    ddraw_after_pixel_write(s);
+    if (s->is_primary && !skip_present) {
         // This write already has a record. Do not rediscover it as a retained
         // pointer write when presenting the primary below.
         if (s->retained_pointer)
             baseline_resync(s);
         ddraw_present(s);
     }
-    if (s->texture_handle)
+    if (s->texture_handle && !host_d3d_legacy_writeback())
         d3d_upload_texture(s);
     else
-        s->tex_dirty = true; // no handle yet; GetHandle will send them
+        s->tex_dirty = true; // deferred upload: submit() or GetHandle will send them
 }
 
 void ddraw_present(ComObj *s) {
@@ -864,12 +908,8 @@ void ddraw_present(ComObj *s) {
     if (!mf_owns_the_screen())
         host_present(gm_ptr(s->pixels), (int)s->width, (int)s->height, (int)s->bpp,
                      pal ? pal->pal : nullptr, (int)s->pitch);
-    // Presenting is NOT sealing. The screen is refreshed by every write to the
-    // primary - a blit, an Unlock, a palette change - and a frame that ended
-    // at each of those would be three frames where the guest drew one, with
-    // the draw and HUD ordering reset in the middle of it. The frame ends
-    // where the vocabulary says it ends: a Flip of the primary chain, or the
-    // production pump's tick.
+    if (host_d3d_legacy_writeback())
+        recycle_legacy_frame_on_present();
 }
 
 // The production frame pump's boundary. The guest's message loop reaches this
@@ -1018,6 +1058,14 @@ std::map<uint64_t, Retained> &retained() {
 std::map<uint32_t, uint32_t> &revisions() {
     static std::map<uint32_t, uint32_t> m;
     return m;
+}
+std::map<uint32_t, uint32_t> &pixel_revisions() {
+    static std::map<uint32_t, uint32_t> m;
+    return m;
+}
+std::set<uint32_t> &live_surfaces() {
+    static std::set<uint32_t> s;
+    return s;
 }
 
 // ---- the frame ------------------------------------------------------------
@@ -1283,8 +1331,7 @@ bool palette_is_on_screen(const ComObj *p) {
     const ComObj *disp = g_display_surface ? com_get(g_display_surface) : nullptr;
     if (disp && disp->kind == K_SURFACE && effective_palette(disp) == p)
         return true;
-    uint32_t n = com_object_count();
-    for (uint32_t id = 1; id <= n; ++id) {
+    for (uint32_t id : live_surfaces()) {
         const ComObj *s = com_get(id);
         if (!s || s->kind != K_SURFACE)
             continue;
@@ -1526,6 +1573,11 @@ uint32_t ddraw_surface_revision(uint32_t id) {
     return it == revisions().end() ? 1u : it->second;
 }
 
+uint32_t ddraw_surface_pixel_revision(uint32_t id) {
+    auto it = pixel_revisions().find(id);
+    return it == pixel_revisions().end() ? 1u : it->second;
+}
+
 uint32_t ddraw_surface_generation(uint32_t id) {
     auto it = generations().find(id);
     return it == generations().end() ? 1u : it->second;
@@ -1546,7 +1598,7 @@ void ddraw_storage_changed(ComObj *s) {
     // revision has to move or a record made after the swap would key to the
     // revision the retained store already holds the OLD bytes for, and lease
     // pre-swap contents for a post-swap picture.
-    ddraw_after_write(s);
+    ddraw_after_pixel_write(s);
 }
 
 // Everything a leased revision needs before its storage goes away for good -
@@ -1561,6 +1613,8 @@ void ddraw_preserve_before_storage_change(ComObj *s) {
 // bytes are copied now - the last moment they exist.
 void ddraw_before_write(ComObj *s) {
     if (!s || s->kind != K_SURFACE || !s->pixels)
+        return;
+    if (host_d3d_legacy_writeback())
         return;
     uint32_t rev = ddraw_surface_revision(s->id);
     auto it = retained().find(retained_key(s->id, rev));
@@ -1593,6 +1647,30 @@ void ddraw_after_write(ComObj *s) {
     if (++g_next_revision < 2)
         g_next_revision = 2;
     revisions()[s->id] = g_next_revision;
+}
+
+void ddraw_after_pixel_write(ComObj *s) {
+    if (!s || s->kind != K_SURFACE)
+        return;
+    if (++g_next_revision < 2)
+        g_next_revision = 2;
+    revisions()[s->id] = g_next_revision;
+    pixel_revisions()[s->id] = g_next_revision;
+}
+
+void ddraw_register_live_surface(uint32_t id) {
+    if (id)
+        live_surfaces().insert(id);
+}
+
+void ddraw_forget_destroyed_surface(uint32_t id) {
+    if (!id)
+        return;
+    live_surfaces().erase(id);
+    revisions().erase(id);
+    pixel_revisions().erase(id);
+    generations().erase(id);
+    baselines().erase(id);
 }
 
 extern "C" {
@@ -1838,9 +1916,21 @@ void ddraw_note_texture_load(void) {
     ++g_access_ref().texture_load;
 }
 
+void recycle_legacy_frame_on_present() {
+    Frame &f = current_frame();
+    f.arena.reset();
+    f.records.clear();
+    f.draws.clear();
+    f.mapping.clear();
+}
+
 void ddraw_record_draw(HostD3DDrawSnapshot *d) {
     if (!d)
         return;
+    if (host_d3d_legacy_writeback()) {
+        ddraw_note_draw();
+        return;
+    }
     Frame &f = current_frame();
     d->in_overlay_pass = f.first_hud_seq != UINT32_MAX && d->seq > f.first_hud_seq;
     HostDrawMapping mapping = HOST_MAPPING_SCENE;
@@ -1868,6 +1958,10 @@ int ddraw_frame_lease_texture(uint32_t handle, uint32_t revision) {
         return 1;
     if (!host_d3d_texture_retain(handle, revision))
         return 0;
+    if (host_d3d_legacy_writeback()) {
+        host_d3d_texture_release(handle, revision);
+        return 1;
+    }
     current_frame().texture_leases.push_back({handle, revision});
     return 1;
 }
@@ -1891,6 +1985,8 @@ void reset_ddraw_for_test(void) {
     frame_pool().clear();
     retained().clear();
     revisions().clear();
+    pixel_revisions().clear();
+    live_surfaces().clear();
     generations().clear();
     palettes().clear();
     lock_shadows().clear();
@@ -1953,6 +2049,13 @@ uint8_t *record_blit(ComObj *dst, const int32_t d[4], const ComObj *src, const i
     int32_t w = d[2] - d[0], h = d[3] - d[1];
     if (w <= 0 || h <= 0)
         return nullptr;
+    if (host_d3d_legacy_writeback()) {
+        if (surface_is_on_screen(dst)) {
+            current_frame().render_surface = dst->id;
+            g_present_since_seal = true;
+        }
+        return nullptr;
+    }
 
     presenter_write();
     Frame &f = current_frame();
@@ -2267,6 +2370,8 @@ void baseline_note_revision(const ComObj *s, uint32_t was_current_at) {
 void baseline_absorb(const ComObj *s, const int32_t r[4], uint32_t was_current_at) {
     if (!s || !s->pixels)
         return;
+    if (host_d3d_legacy_writeback() && !s->retained_pointer)
+        return;
     auto it = baselines().find(s->id);
     if (it == baselines().end() || !baseline_matches(it->second, s))
         return;
@@ -2345,15 +2450,20 @@ void lock_shadow_take(ComObj *s, const int32_t r[4], uint32_t flags, uint32_t lo
     // The region's "before" is the baseline, brought up to the pixels first
     // unless nothing has written the surface since it was: what was there at
     // Lock is what Unlock compares with, exactly as a copy taken now would be.
-    bool fresh = false;
-    Baseline &b = baseline_of(s, &fresh);
-    const uint32_t revision = ddraw_surface_revision(s->id);
-    if (!fresh && b.revision != revision) {
-        baseline_sync(b, s, r);
-        b.revision = covers_surface(s, r) ? revision : 0;
+    if (host_d3d_legacy_writeback() && !s->retained_pointer) {
+        sh.baseline = false;
+        sh.armed = true;
+    } else {
+        bool fresh = false;
+        Baseline &b = baseline_of(s, &fresh);
+        const uint32_t revision = ddraw_surface_revision(s->id);
+        if (!fresh && b.revision != revision) {
+            baseline_sync(b, s, r);
+            b.revision = covers_surface(s, r) ? revision : 0;
+        }
+        sh.baseline = true;
+        sh.armed = true;
     }
-    sh.baseline = true;
-    sh.armed = true;
     // Only a pointer the guest writes through with its own code. A DC lock is
     // written by the GDI shims, which no range sees.
     if (guest_pointer && s->pixels_bytes && dirty_open(s)) {
@@ -2505,6 +2615,11 @@ bool lock_shadow_record(ComObj *s, const int32_t *unlock_rect, uint32_t unlock_p
     uint32_t bb = bytes_per_pixel(s->bpp);
     if (lw <= 0 || lh <= 0)
         return false;
+    if (host_d3d_legacy_writeback() && !sh.baseline && sh.bytes.empty()) {
+        if (narrowed && written_lo >= written_hi)
+            return false;
+        return true;
+    }
 
     // The changed pixels, and their bounding box. A decoder rewrites the whole
     // region; a menu writes a few words of it. Recording the box rather than
@@ -2549,6 +2664,14 @@ bool lock_shadow_record(ComObj *s, const int32_t *unlock_rect, uint32_t unlock_p
         return false;
     while (band1 > band0 && !row_differs(band1))
         --band1;
+    if (host_d3d_legacy_writeback()) {
+        if (base) {
+            const size_t n = (size_t)sh.row_bytes;
+            for (int32_t y = band0; y <= band1; ++y)
+                memcpy(baseline_row(*base, sh.r[1] + y) + (size_t)sh.r[0] * bb, row_now(y), n);
+        }
+        return true;
+    }
     const int32_t band_h = band1 - band0 + 1;
     std::vector<uint8_t> changed((size_t)lw * band_h, 0);
     int32_t x0 = lw, y0 = lh, x1 = -1, y1 = -1;
@@ -2868,7 +2991,11 @@ void Surface_Blt(X86 *c) {
     if (flags & DDBLT_ROP)
         log_once("ddraw.rop", "ddraw: Blt DDBLT_ROP is ignored");
     const uint32_t before = ddraw_surface_revision(dst->id);
-    surface_pixels_changed(dst);
+    // Skip intermediate primary presents for any auxiliary blit onto the primary surface
+    // other than CDisplay::Present (0x1002a10e -> ret 0x1002a111).
+    const uint32_t caller_ret = gm_valid(c->r[R_ESP], 4) ? rd32(c->r[R_ESP]) : 0;
+    const bool skip_present = dst->is_primary && (caller_ret != 0x1002a111u);
+    surface_pixels_changed(dst, skip_present);
     baseline_absorb(dst, d, before);
     com_ret(c, DD_OK);
 }
@@ -2994,7 +3121,8 @@ void Surface_EnumAttachedSurfaces(X86 *c) {
         return;
     }
     bool v2 = this_is_v2_iface(c);
-    ComIface want = v2 ? IF_DDSURFACE4 : IF_DDSURFACE;
+    ComIface self_if = com_iface_of(arg(c, 0));
+    ComIface want = (self_if == IF_DDSURFACE7) ? IF_DDSURFACE7 : (v2 ? IF_DDSURFACE4 : IF_DDSURFACE);
     for (uint32_t id = s->back_obj; id;) {
         ComObj *b = com_get(id);
         if (!b)
@@ -3517,7 +3645,10 @@ void Surface_SetPalette(X86 *c) {
     if (s->texture_handle && palette_moved) {
         ddraw_before_write(s);
         ddraw_after_write(s);
-        d3d_upload_texture(s);
+        if (host_d3d_legacy_writeback())
+            s->tex_dirty = true;
+        else
+            d3d_upload_texture(s);
     }
     com_ret(c, DD_OK);
 }
@@ -3549,7 +3680,8 @@ void Surface_Unlock(X86 *c) {
     const int32_t *unlock_rect = nullptr;
     uint32_t unlock_ptr = 0;
     uint32_t a1 = arg(c, 1);
-    if (com_iface_of(arg(c, 0)) == IF_DDSURFACE4) {
+    ComIface self_if = com_iface_of(arg(c, 0));
+    if (self_if == IF_DDSURFACE4 || self_if == IF_DDSURFACE7) {
         if (a1 && gm_valid(a1, 16)) {
             for (int i = 0; i < 4; ++i)
                 ur[i] = (int32_t)rd32(a1 + (uint32_t)i * 4);
@@ -3564,15 +3696,21 @@ void Surface_Unlock(X86 *c) {
     // belong to.
     const uint32_t before = ddraw_surface_revision(s->id);
     bool wrote = lock_shadow_record(s, unlock_rect, unlock_ptr);
-    if (wrote)
+    static std::map<uint32_t, bool> g_pending_lock_wrote;
+    if (wrote) {
+        g_pending_lock_wrote[s->id] = true;
         ddraw_note_cpu_write_impl(s);
+    }
     // The screen and the renderer are told once, when the last lock is gone:
     // a nested Unlock leaves the guest still holding a pointer.
     if (!s->lock_count) {
-        surface_pixels_changed(s);
-        // The diff published what this lock wrote, so the baseline it brought
-        // up to date is current at the revision that made.
-        baseline_note_revision(s, before);
+        if (g_pending_lock_wrote[s->id]) {
+            g_pending_lock_wrote[s->id] = false;
+            surface_pixels_changed(s);
+            // The diff published what this lock wrote, so the baseline it brought
+            // up to date is current at the revision that made.
+            baseline_note_revision(s, before);
+        }
     }
     com_ret(c, DD_OK);
 }
@@ -3596,7 +3734,11 @@ void Surface_GetDDInterface(X86 *c) {
         return;
     }
     com_addref(dd);
-    com_out_ptr(out, com_view(dd, IF_DIRECTDRAW2));
+    ComIface self_if = com_iface_of(arg(c, 0));
+    ComIface dd_if = (self_if == IF_DDSURFACE7)
+                         ? IF_DIRECTDRAW7
+                         : (self_if == IF_DDSURFACE4 ? IF_DIRECTDRAW4 : IF_DIRECTDRAW2);
+    com_out_ptr(out, com_view(dd, dd_if));
     com_ret(c, DD_OK);
 }
 
@@ -3666,10 +3808,110 @@ void Surface_SetSurfaceDesc(X86 *c) {
     com_ret(c, DDERR_UNSUPPORTED);
 }
 
-// --- IDirectDrawSurface4 additions
-DX_STUB(Surface_SetPrivateData, DDERR_UNSUPPORTED)
-DX_STUB(Surface_GetPrivateData, DDERR_NOTFOUND)
-DX_STUB(Surface_FreePrivateData, DDERR_NOTFOUND)
+// --- IDirectDrawSurface4 / IDirectDrawSurface7 additions
+void Surface_SetPrivateData(X86 *c) {
+    ComObj *s = this_surface(c);
+    uint32_t guid_addr = arg(c, 1);
+    uint32_t data_addr = arg(c, 2);
+    uint32_t cb_size = arg(c, 3);
+    uint32_t flags = arg(c, 4);
+    if (!s || !guid_addr || !gm_valid(guid_addr, 16) || !data_addr || !gm_fits(data_addr, cb_size)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    std::array<uint8_t, 16> key;
+    memcpy(key.data(), gm_ptr(guid_addr), 16);
+    ComObj::PrivateData pd;
+    pd.flags = flags;
+    pd.data.assign(gm_ptr(data_addr), gm_ptr(data_addr) + cb_size);
+    s->private_data[key] = std::move(pd);
+    com_ret(c, DD_OK);
+}
+
+void Surface_GetPrivateData(X86 *c) {
+    ComObj *s = this_surface(c);
+    uint32_t guid_addr = arg(c, 1);
+    uint32_t buf_addr = arg(c, 2);
+    uint32_t size_addr = arg(c, 3);
+    if (!s || !guid_addr || !gm_valid(guid_addr, 16) || !size_addr || !gm_valid(size_addr, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    std::array<uint8_t, 16> key;
+    memcpy(key.data(), gm_ptr(guid_addr), 16);
+    auto it = s->private_data.find(key);
+    if (it == s->private_data.end()) {
+        com_ret(c, DDERR_NOTFOUND);
+        return;
+    }
+    uint32_t cap = rd32(size_addr);
+    uint32_t need = (uint32_t)it->second.data.size();
+    wr32(size_addr, need);
+    if (!buf_addr || cap < need || !gm_fits(buf_addr, need)) {
+        com_ret(c, 0x8876023au /* DDERR_MOREDATA */);
+        return;
+    }
+    memcpy(gm_ptr(buf_addr), it->second.data.data(), need);
+    com_ret(c, DD_OK);
+}
+
+void Surface_FreePrivateData(X86 *c) {
+    ComObj *s = this_surface(c);
+    uint32_t guid_addr = arg(c, 1);
+    if (!s || !guid_addr || !gm_valid(guid_addr, 16)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    std::array<uint8_t, 16> key;
+    memcpy(key.data(), gm_ptr(guid_addr), 16);
+    if (s->private_data.erase(key) == 0) {
+        com_ret(c, DDERR_NOTFOUND);
+        return;
+    }
+    com_ret(c, DD_OK);
+}
+
+void Surface_SetPriority(X86 *c) {
+    ComObj *s = this_surface(c);
+    if (!s) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    s->priority = arg(c, 1);
+    com_ret(c, DD_OK);
+}
+
+void Surface_GetPriority(X86 *c) {
+    ComObj *s = this_surface(c);
+    uint32_t out = arg(c, 1);
+    if (!s || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, s->priority);
+    com_ret(c, DD_OK);
+}
+
+void Surface_SetLOD(X86 *c) {
+    ComObj *s = this_surface(c);
+    if (!s) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    s->lod = arg(c, 1);
+    com_ret(c, DD_OK);
+}
+
+void Surface_GetLOD(X86 *c) {
+    ComObj *s = this_surface(c);
+    uint32_t out = arg(c, 1);
+    if (!s || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, s->lod);
+    com_ret(c, DD_OK);
+}
 
 void Surface_GetUniquenessValue(X86 *c) {
     ComObj *s = this_surface(c);
@@ -3744,6 +3986,23 @@ const ComMethod g_surface4[] = {
     {"ChangeUniquenessValue", 1, Surface_ChangeUniquenessValue},
 };
 
+const ComMethod g_surface7[] = {
+    SURFACE_COMMON_SLOTS,
+    {"GetDDInterface", 2, Surface_GetDDInterface},
+    {"PageLock", 2, Surface_PageLock},
+    {"PageUnlock", 2, Surface_PageUnlock},
+    {"SetSurfaceDesc", 3, Surface_SetSurfaceDesc},
+    {"SetPrivateData", 5, Surface_SetPrivateData},
+    {"GetPrivateData", 4, Surface_GetPrivateData},
+    {"FreePrivateData", 2, Surface_FreePrivateData},
+    {"GetUniquenessValue", 2, Surface_GetUniquenessValue},
+    {"ChangeUniquenessValue", 1, Surface_ChangeUniquenessValue},
+    {"SetPriority", 2, Surface_SetPriority},
+    {"GetPriority", 2, Surface_GetPriority},
+    {"SetLOD", 2, Surface_SetLOD},
+    {"GetLOD", 2, Surface_GetLOD},
+};
+
 // ===========================================================================
 // IDirectDrawPalette
 // ===========================================================================
@@ -3779,7 +4038,7 @@ void Palette_GetEntries(X86 *c) {
         wr8(a + 0, (uint8_t)(v >> 16)); // peRed
         wr8(a + 1, (uint8_t)(v >> 8));  // peGreen
         wr8(a + 2, (uint8_t)v);         // peBlue
-        wr8(a + 3, 0);                  // peFlags
+        wr8(a + 3, (uint8_t)(v >> 24)); // peFlags
     }
     com_ret(c, DD_OK);
 }
@@ -3790,8 +4049,8 @@ DX_STUB(Palette_Initialize, DDERR_INVALIDOBJECT) // already initialised
 void palette_load(ComObj *p, uint32_t base, uint32_t count, uint32_t src) {
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t a = src + i * 4;
-        p->pal[base + i] =
-            ((uint32_t)rd8(a + 0) << 16) | ((uint32_t)rd8(a + 1) << 8) | (uint32_t)rd8(a + 2);
+        p->pal[base + i] = ((uint32_t)rd8(a + 3) << 24) | ((uint32_t)rd8(a + 0) << 16) |
+                           ((uint32_t)rd8(a + 1) << 8) | (uint32_t)rd8(a + 2);
     }
 }
 
@@ -3825,8 +4084,7 @@ void Palette_SetEntries(X86 *c) {
     // for a texture. A hardware driver reads the palette when it samples, so
     // the change is simply live; expanding at upload time is what makes a
     // refresh necessary here.
-    uint32_t n = com_object_count();
-    for (uint32_t id = 1; id <= n; ++id) {
+    for (uint32_t id : live_surfaces()) {
         ComObj *s = com_get(id);
         if (!s || s->kind != K_SURFACE || effective_palette(s) != p)
             continue;
@@ -3840,7 +4098,10 @@ void Palette_SetEntries(X86 *c) {
             // texture on the display palette would never fade at all.
             ddraw_before_write(s);
             ddraw_after_write(s);
-            d3d_upload_texture(s);
+            if (host_d3d_legacy_writeback())
+                s->tex_dirty = true;
+            else
+                d3d_upload_texture(s);
         }
     }
     com_ret(c, DD_OK);
@@ -4117,7 +4378,7 @@ void create_surface(X86 *c, bool v2_iface) {
         return;
     }
 
-    ComObj *s = com_new(K_SURFACE);
+    ComObj *s = new_surface();
     s->caps = caps;
     s->owner_dd = dd->id;
 
@@ -4213,7 +4474,23 @@ void create_surface(X86 *c, bool v2_iface) {
         s->has_ckey_dst = true;
     }
 
-    if (!surface_alloc_pixels(s)) {
+    if (flags & DDSD_LPSURFACE) {
+        uint32_t p = rd32(desc + DDSD_OFF_lpSurface);
+        uint32_t row = s->width * bytes_per_pixel(s->bpp);
+        uint32_t new_pitch =
+            (flags & DDSD_PITCH) ? rd32(desc + DDSD_OFF_lPitch) : pitch_for(s->width, s->bpp);
+        uint64_t span = (uint64_t)new_pitch * s->height;
+        if (!p || !new_pitch || new_pitch < row || !span || span > (uint64_t)GUEST_SIZE ||
+            !gm_fits(p, span)) {
+            com_release(s);
+            com_ret(c, DDERR_INVALIDPARAMS);
+            return;
+        }
+        s->pixels = p;
+        s->pitch = new_pitch;
+        s->pixels_bytes = (uint32_t)span;
+        s->owns_pixels = false;
+    } else if (!surface_alloc_pixels(s)) {
         com_release(s);
         com_ret(c, DDERR_OUTOFMEMORY);
         return;
@@ -4228,7 +4505,7 @@ void create_surface(X86 *c, bool v2_iface) {
     }
     ComObj *tail = s;
     for (uint32_t i = 0; i < nback; ++i) {
-        ComObj *b = com_new(K_SURFACE);
+        ComObj *b = new_surface();
         b->implicit_backbuffer = true;
         b->owner_dd = dd->id;
         b->width = s->width;
@@ -4251,8 +4528,52 @@ void create_surface(X86 *c, bool v2_iface) {
         tail = b;
         dd->surfaces.push_back(b->id);
     }
+    uint32_t nmip = 0;
+    if (caps & 0x00400000u /* DDSCAPS_MIPMAP */) {
+        if (flags & 0x00020000u /* DDSD_MIPMAPCOUNT */) {
+            nmip = rd32(desc + DDSD_OFF_dwMipMapCount);
+        } else {
+            uint32_t m = std::max(s->width, s->height);
+            nmip = 1;
+            while (m > 1) {
+                m >>= 1;
+                ++nmip;
+            }
+        }
+    }
+    if (nmip > 1 && nback == 0) {
+        if (nmip > 16)
+            nmip = 16;
+        uint32_t mw = s->width, mh = s->height;
+        for (uint32_t i = 1; i < nmip; ++i) {
+            mw = std::max(1u, mw >> 1);
+            mh = std::max(1u, mh >> 1);
+            ComObj *m = new_surface();
+            m->implicit_backbuffer = true;
+            m->owner_dd = dd->id;
+            m->width = mw;
+            m->height = mh;
+            m->bpp = s->bpp;
+            m->rmask = s->rmask;
+            m->gmask = s->gmask;
+            m->bmask = s->bmask;
+            m->amask = s->amask;
+            m->caps = (caps & ~0x00000008u /* DDSCAPS_COMPLEX */) | 0x00400000u /* DDSCAPS_MIPMAP */;
+            if (!surface_alloc_pixels(m)) {
+                com_release(m);
+                com_release(s);
+                com_ret(c, DDERR_OUTOFMEMORY);
+                return;
+            }
+            tail->back_obj = m->id;
+            m->front_obj = s->id;
+            tail = m;
+            dd->surfaces.push_back(m->id);
+        }
+    }
     dd->surfaces.push_back(s->id);
-    ComIface want = v2_iface ? IF_DDSURFACE4 : IF_DDSURFACE;
+    ComIface caller_if = com_iface_of(arg(c, 0));
+    ComIface want = (caller_if == IF_DIRECTDRAW7) ? IF_DDSURFACE7 : (v2_iface ? IF_DDSURFACE4 : IF_DDSURFACE);
     uint32_t view = com_view(s, want);
     if (!view) {
         com_release(s);
@@ -4319,7 +4640,7 @@ void DD_DuplicateSurface(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    ComObj *s = com_new(K_SURFACE);
+    ComObj *s = new_surface();
     s->owner_dd = dd->id;
     s->caps = src->caps & ~(DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER);
     s->width = src->width;
@@ -4341,7 +4662,8 @@ void DD_DuplicateSurface(X86 *c) {
         memcpy(gm_ptr(s->pixels), gm_ptr(src->pixels),
                std::min(s->pixels_bytes, src->pixels_bytes));
     ComIface f = com_iface_of(arg(c, 0));
-    uint32_t view = com_view(s, f == IF_DIRECTDRAW4 ? IF_DDSURFACE4 : IF_DDSURFACE);
+    ComIface want = (f == IF_DIRECTDRAW7) ? IF_DDSURFACE7 : (f == IF_DIRECTDRAW4 ? IF_DDSURFACE4 : IF_DDSURFACE);
+    uint32_t view = com_view(s, want);
     if (!view) {
         com_release(s);
         com_ret(c, E_OUTOFMEMORY);
@@ -4362,7 +4684,8 @@ void DD_EnumDisplayModes(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4;
+    ComIface f = com_iface_of(arg(c, 0));
+    bool v2 = f == IF_DIRECTDRAW4 || f == IF_DIRECTDRAW7;
 
     // A caller may restrict the enumeration by width, height or bit depth.
     uint32_t want_flags = 0, want_w = 0, want_h = 0, want_bpp = 0;
@@ -4401,6 +4724,12 @@ void DD_EnumDisplayModes(X86 *c) {
         if (m.bpp == 8) {
             wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB | DDPF_PALETTEINDEXED8);
             wr32(pf + DDPF_OFF_dwRGBBitCount, 8);
+        } else if (m.bpp == 32) {
+            wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB);
+            wr32(pf + DDPF_OFF_dwRGBBitCount, 32);
+            wr32(pf + DDPF_OFF_dwRBitMask, 0x00ff0000u);
+            wr32(pf + DDPF_OFF_dwGBitMask, 0x0000ff00u);
+            wr32(pf + DDPF_OFF_dwBBitMask, 0x000000ffu);
         } else {
             wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB);
             wr32(pf + DDPF_OFF_dwRGBBitCount, 16);
@@ -4423,8 +4752,9 @@ void DD_EnumSurfaces(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4;
-    ComIface want = v2 ? IF_DDSURFACE4 : IF_DDSURFACE;
+    ComIface f = com_iface_of(arg(c, 0));
+    bool v2 = f == IF_DIRECTDRAW4 || f == IF_DIRECTDRAW7;
+    ComIface want = (f == IF_DIRECTDRAW7) ? IF_DDSURFACE7 : (v2 ? IF_DDSURFACE4 : IF_DDSURFACE);
     // DDENUMSURFACES_DOESEXIST (2) over the surfaces this device made is the
     // only mode with a defined answer here.
     for (uint32_t id : dd->surfaces) {
@@ -4446,8 +4776,24 @@ void DD_FlipToGDISurface(X86 *c) {
     com_ret(c, DD_OK);
 }
 
+static void compute_reported_vidmem(uint32_t *out_total, uint32_t *out_free) {
+    const uint32_t kTotalVidMem = 128u * 1024u * 1024u;
+    const uint64_t kMaxReportedFree = 112ull * 1024ull * 1024ull;
+    const uint64_t kHeapReserve = 32ull * 1024ull * 1024ull;
+    uint64_t hb = heap_free_bytes();
+    uint32_t free_mem = hb > kHeapReserve
+                            ? (uint32_t)std::min<uint64_t>(kMaxReportedFree, hb - kHeapReserve)
+                            : (uint32_t)(hb / 2);
+    if (out_total)
+        *out_total = kTotalVidMem;
+    if (out_free)
+        *out_free = free_mem;
+}
+
 void DD_GetCaps(X86 *c) {
     uint32_t hw = arg(c, 1), hel = arg(c, 2);
+    uint32_t vram_total = 0, vram_free = 0;
+    compute_reported_vidmem(&vram_total, &vram_free);
     // dwSize is the caller's; DirectDraw fills only as much as it says.
     for (uint32_t addr : {hw, hel}) {
         if (!addr || !gm_valid(addr, 4))
@@ -4457,10 +4803,20 @@ void DD_GetCaps(X86 *c) {
             continue;
         gm_zero(addr + 4, size - 4);
         wr32(addr + DDCAPS_OFF_dwCaps, DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_BLTSTRETCH |
-                                           DDCAPS_COLORKEY | DDCAPS_PALETTE | DDCAPS_3D);
+                                           DDCAPS_COLORKEY | DDCAPS_PALETTE | DDCAPS_3D |
+                                           0x80000000u /* DDCAPS_CANBLTSYSMEM */);
+        if (size >= 12)
+            wr32(addr + 8, 0x00001000u /* DDCAPS2_WIDESURFACES */ |
+                               0x00800000u /* DDCAPS2_CANMANAGETEXTURE */);
+        if (size >= DDCAPS_OFF_dwCKeyCaps + 4)
+            wr32(addr + DDCAPS_OFF_dwCKeyCaps, 0x00000200u /* DDCKEYCAPS_SRCBLT */);
+        if (size >= 0x44) {
+            wr32(addr + 0x3c, vram_total);
+            wr32(addr + 0x40, vram_free);
+        }
         if (size > DDCAPS_OFF_dwVidMemTotal + 4) {
-            wr32(addr + DDCAPS_OFF_dwVidMemTotal, 32u * 1024 * 1024);
-            wr32(addr + DDCAPS_OFF_dwVidMemFree, 24u * 1024 * 1024);
+            wr32(addr + DDCAPS_OFF_dwVidMemTotal, vram_total);
+            wr32(addr + DDCAPS_OFF_dwVidMemFree, vram_free);
         }
     }
     com_ret(c, DD_OK);
@@ -4473,7 +4829,8 @@ void DD_GetDisplayMode(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = desc_is_v2(out, com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4);
+    ComIface f = com_iface_of(arg(c, 0));
+    bool v2 = desc_is_v2(out, f == IF_DIRECTDRAW4 || f == IF_DIRECTDRAW7);
     uint32_t size = v2 ? DDSD2_SIZE : DDSD_SIZE;
     if (!gm_valid(out, size)) {
         com_ret(c, DDERR_INVALIDPARAMS);
@@ -4495,6 +4852,12 @@ void DD_GetDisplayMode(X86 *c) {
     if (bpp == 8) {
         wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB | DDPF_PALETTEINDEXED8);
         wr32(pf + DDPF_OFF_dwRGBBitCount, 8);
+    } else if (bpp == 32) {
+        wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB);
+        wr32(pf + DDPF_OFF_dwRGBBitCount, 32);
+        wr32(pf + DDPF_OFF_dwRBitMask, 0x00ff0000u);
+        wr32(pf + DDPF_OFF_dwGBitMask, 0x0000ff00u);
+        wr32(pf + DDPF_OFF_dwBBitMask, 0x000000ffu);
     } else {
         wr32(pf + DDPF_OFF_dwFlags, DDPF_RGB);
         wr32(pf + DDPF_OFF_dwRGBBitCount, bpp);
@@ -4656,10 +5019,12 @@ void DD_WaitForVerticalBlank(X86 *c) {
 // --- IDirectDraw2 addition
 void DD_GetAvailableVidMem(X86 *c) {
     uint32_t total = arg(c, 2), free_ = arg(c, 3);
+    uint32_t vram_total = 0, vram_free = 0;
+    compute_reported_vidmem(&vram_total, &vram_free);
     if (total && gm_valid(total, 4))
-        wr32(total, 32u * 1024 * 1024);
+        wr32(total, vram_total);
     if (free_ && gm_valid(free_, 4))
-        wr32(free_, 24u * 1024 * 1024);
+        wr32(free_, vram_free);
     com_ret(c, DD_OK);
 }
 
@@ -4737,6 +5102,9 @@ const ComMethod g_ddraw2[] = {
     {"GetAvailableVidMem", 4, DD_GetAvailableVidMem},
 };
 
+DX_STUB(DD_StartModeTest, DDERR_UNSUPPORTED)
+DX_STUB(DD_EvaluateMode, DDERR_UNSUPPORTED)
+
 const ComMethod g_ddraw4[] = {
     DD_COMMON_SLOTS_HEAD,
     {"CreateSurface", 4, DD_CreateSurface4}, // DDSURFACEDESC2
@@ -4748,6 +5116,21 @@ const ComMethod g_ddraw4[] = {
     {"RestoreAllSurfaces", 1, DD_RestoreAllSurfaces},
     {"TestCooperativeLevel", 1, DD_TestCooperativeLevel},
     {"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier},
+};
+
+const ComMethod g_ddraw7[] = {
+    DD_COMMON_SLOTS_HEAD,
+    {"CreateSurface", 4, DD_CreateSurface4}, // DDSURFACEDESC2
+    DD_COMMON_SLOTS_TAIL,
+    {"SetDisplayMode", 6, DD_SetDisplayMode2},
+    {"WaitForVerticalBlank", 3, DD_WaitForVerticalBlank},
+    {"GetAvailableVidMem", 4, DD_GetAvailableVidMem},
+    {"GetSurfaceFromDC", 3, DD_GetSurfaceFromDC},
+    {"RestoreAllSurfaces", 1, DD_RestoreAllSurfaces},
+    {"TestCooperativeLevel", 1, DD_TestCooperativeLevel},
+    {"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier},
+    {"StartModeTest", 4, DD_StartModeTest},
+    {"EvaluateMode", 3, DD_EvaluateMode},
 };
 
 // ===========================================================================
@@ -4791,7 +5174,7 @@ void DirectDrawCreate(X86 *c) {
 // DirectDrawCreate/QueryInterface fallback. Do not return an older vtable for
 // IID_IDirectDraw7: its callers would invoke incompatible method signatures.
 void DirectDrawCreateEx(X86 *c) {
-    const uint32_t out = arg(c, 1), iid = arg(c, 2), outer = arg(c, 3);
+    const uint32_t guid = arg(c, 0), out = arg(c, 1), iid = arg(c, 2), outer = arg(c, 3);
     if (!out || !gm_valid(out, 4)) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
@@ -4805,7 +5188,21 @@ void DirectDrawCreateEx(X86 *c) {
         com_ret(c, CLASS_E_NOAGGREGATION);
         return;
     }
-    com_ret(c, DDERR_UNSUPPORTED);
+    ComObj *dd = com_new(K_DDRAW);
+    dd->mode_w = 640;
+    dd->mode_h = 480;
+    dd->mode_bpp = 32;
+    uint32_t view = com_view(dd, IF_DIRECTDRAW7);
+    if (!view) {
+        com_release(dd);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    if (!g_primary_dd)
+        g_primary_dd = dd->id;
+    wr32(out, view);
+    LOGV("ddraw: DirectDrawCreateEx(guid=%08x) -> %08x", guid, view);
+    com_ret(c, DD_OK);
 }
 
 void enumerate_devices(X86 *c, bool wide, bool extended) {
@@ -4909,6 +5306,7 @@ void ddraw_register() {
     com_define(IF_DIRECTDRAW, "DDRAW.dll", "IDirectDraw", g_ddraw1, std::size(g_ddraw1));
     com_define(IF_DIRECTDRAW2, "DDRAW.dll", "IDirectDraw2", g_ddraw2, std::size(g_ddraw2));
     com_define(IF_DIRECTDRAW4, "DDRAW.dll", "IDirectDraw4", g_ddraw4, std::size(g_ddraw4));
+    com_define(IF_DIRECTDRAW7, "DDRAW.dll", "IDirectDraw7", g_ddraw7, std::size(g_ddraw7));
     com_define(IF_DDSURFACE, "DDRAW.dll", "IDirectDrawSurface", g_surface1, std::size(g_surface1));
     com_define(IF_DDSURFACE2, "DDRAW.dll", "IDirectDrawSurface2", g_surface2,
                std::size(g_surface2));
@@ -4916,6 +5314,8 @@ void ddraw_register() {
                std::size(g_surface3));
     com_define(IF_DDSURFACE4, "DDRAW.dll", "IDirectDrawSurface4", g_surface4,
                std::size(g_surface4));
+    com_define(IF_DDSURFACE7, "DDRAW.dll", "IDirectDrawSurface7", g_surface7,
+               std::size(g_surface7));
     com_define(IF_DDPALETTE, "DDRAW.dll", "IDirectDrawPalette", g_palette, std::size(g_palette));
     com_define(IF_DDCLIPPER, "DDRAW.dll", "IDirectDrawClipper", g_clipper, std::size(g_clipper));
     com_define(IF_DDCOLORCONTROL, "DDRAW.dll", "IDirectDrawColorControl", g_colorcontrol,
@@ -4924,10 +5324,12 @@ void ddraw_register() {
     com_bind(IF_DIRECTDRAW, K_DDRAW);
     com_bind(IF_DIRECTDRAW2, K_DDRAW);
     com_bind(IF_DIRECTDRAW4, K_DDRAW);
+    com_bind(IF_DIRECTDRAW7, K_DDRAW);
     com_bind(IF_DDSURFACE, K_SURFACE);
     com_bind(IF_DDSURFACE2, K_SURFACE);
     com_bind(IF_DDSURFACE3, K_SURFACE);
     com_bind(IF_DDSURFACE4, K_SURFACE);
+    com_bind(IF_DDSURFACE7, K_SURFACE);
     com_bind(IF_DDPALETTE, K_PALETTE);
     com_bind(IF_DDCLIPPER, K_CLIPPER);
     com_bind(IF_DDCOLORCONTROL, K_SURFACE);
@@ -4935,10 +5337,12 @@ void ddraw_register() {
     com_register_iid(IF_DIRECTDRAW, IID_IDirectDraw_);
     com_register_iid(IF_DIRECTDRAW2, IID_IDirectDraw2_);
     com_register_iid(IF_DIRECTDRAW4, IID_IDirectDraw4_);
+    com_register_iid(IF_DIRECTDRAW7, IID_IDirectDraw7_);
     com_register_iid(IF_DDSURFACE, IID_IDirectDrawSurface_);
     com_register_iid(IF_DDSURFACE2, IID_IDirectDrawSurface2_);
     com_register_iid(IF_DDSURFACE3, IID_IDirectDrawSurface3_);
     com_register_iid(IF_DDSURFACE4, IID_IDirectDrawSurface4_);
+    com_register_iid(IF_DDSURFACE7, IID_IDirectDrawSurface7_);
     com_register_iid(IF_DDPALETTE, IID_IDirectDrawPalette_);
     com_register_iid(IF_DDCLIPPER, IID_IDirectDrawClipper_);
     com_register_iid(IF_DDCOLORCONTROL, IID_IDirectDrawColorControl_);

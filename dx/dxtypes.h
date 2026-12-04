@@ -462,7 +462,7 @@ static inline uint32_t d3d_vertex_stride(uint32_t vt) {
 static const uint32_t D3DTRANSFORMSTATE_WORLD = 1u;
 static const uint32_t D3DTRANSFORMSTATE_VIEW = 2u;
 static const uint32_t D3DTRANSFORMSTATE_PROJECTION = 3u;
-static const uint32_t D3DTRANSFORMSTATE_MAX = 4u;
+static const uint32_t D3DTRANSFORMSTATE_MAX = 32u;
 
 // The render-state enumeration tops out at 152 in DX6; the shim keeps a
 // snapshot array of this many dwords.

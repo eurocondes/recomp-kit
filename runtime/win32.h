@@ -401,6 +401,7 @@ uint32_t guest_wait_objects(const uint32_t *handles, uint32_t count, bool wait_a
 // sleep: a cooperative thread holds the baton for as long as it sits there, so
 // the thread that would satisfy the wait could never run.
 bool host_guest_yield();
+void host_sched_take_stats(uint64_t *main_wait_ns, uint64_t *worker_run_ns, uint32_t *handoffs);
 
 // Signals a guest event object from a host thread - an AppKit event handler,
 // an audio callback, anything not running guest code. Safe to call while a

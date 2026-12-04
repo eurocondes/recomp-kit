@@ -60,6 +60,7 @@ void ddraw_pump_present(void);
 // uploaded from it: one number, bumped by every write, so a draw and a blit
 // record naming the same revision mean the same pixels.
 uint32_t ddraw_surface_revision(uint32_t surface_id);
+uint32_t ddraw_surface_pixel_revision(uint32_t surface_id);
 uint32_t ddraw_surface_generation(uint32_t surface_id);
 // Called around a change to what a surface's pixels ARE, by a path that does
 // not go through the DirectDraw write paths: a texture Load, a palette

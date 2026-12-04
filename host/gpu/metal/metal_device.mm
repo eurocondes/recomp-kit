@@ -193,8 +193,12 @@ void MetalDevice::wait_for_gpu() {
         std::lock_guard lock(mutex_);
         last = last_committed_;
     }
-    if (last)
+    if (last) {
         [last waitUntilCompleted];
+        std::lock_guard lock(mutex_);
+        if (last_committed_ == last)
+            last_committed_ = nil;
+    }
 }
 
 // --- textures ---------------------------------------------------------------
@@ -215,9 +219,18 @@ Texture MetalDevice::create_texture(const TextureDesc &desc) {
     if (desc.usage & UsageStorage)
         usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     d.usage = usage ? usage : MTLTextureUsageShaderRead;
-    const bool cpu = (desc.usage & UsageCpu) && desc.format != Format::Depth32F;
-    d.storageMode = cpu ? MTLStorageModeShared : MTLStorageModePrivate;
+    // On Apple Silicon unified memory, color and R8 render targets can live in
+    // MTLStorageModeShared so CPU surface uploads and legacy write-back readbacks
+    // access unified memory directly after wait_for_gpu() without allocating
+    // per-frame staging MTLBuffers or submitting extra synchronous blit passes.
+    const bool cpu_requested = (desc.usage & UsageCpu) && desc.format != Format::Depth32F;
+    const bool unified_shareable = device_.hasUnifiedMemory && desc.format != Format::Depth32F;
+    d.storageMode = (cpu_requested || unified_shareable) ? MTLStorageModeShared : MTLStorageModePrivate;
     id<MTLTexture> texture = [device_ newTextureWithDescriptor:d];
+    if (!texture && !cpu_requested && d.storageMode == MTLStorageModeShared) {
+        d.storageMode = MTLStorageModePrivate;
+        texture = [device_ newTextureWithDescriptor:d];
+    }
     if (!texture)
         return {};
     std::lock_guard lock(mutex_);
@@ -266,6 +279,8 @@ bool MetalDevice::upload(Texture t, Region r, const void *bytes, int pitch, int 
         if (r.x < 0 || r.y < 0 || r.w <= 0 || r.h <= 0 || r.x + r.w > w || r.y + r.h > h)
             return false;
         if (texture.storageMode == MTLStorageModeShared) {
+            if (texture.usage & MTLTextureUsageRenderTarget)
+                wait_for_gpu();
             [texture replaceRegion:MTLRegionMake2D(r.x, r.y, r.w, r.h)
                        mipmapLevel:level
                          withBytes:bytes

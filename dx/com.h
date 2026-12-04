@@ -26,6 +26,7 @@
 #include "../runtime/imports.h"
 #include "dxtypes.h"
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -47,17 +48,21 @@ enum ComIface : uint16_t {
     IF_DIRECTDRAW,
     IF_DIRECTDRAW2,
     IF_DIRECTDRAW4,
+    IF_DIRECTDRAW7,
     IF_DDSURFACE,
     IF_DDSURFACE2,
     IF_DDSURFACE3,
     IF_DDSURFACE4,
+    IF_DDSURFACE7,
     IF_DDPALETTE,
     IF_DDCLIPPER,
     IF_DDCOLORCONTROL,
     IF_D3D,
     IF_D3D2,
     IF_D3D3,
+    IF_D3D7,
     IF_D3DDEVICE3,
+    IF_D3DDEVICE7,
     IF_D3DVIEWPORT3,
     IF_D3DMATERIAL3,
     IF_D3DDEVICE2,
@@ -65,6 +70,7 @@ enum ComIface : uint16_t {
     IF_D3DMATERIAL2,
     IF_D3DLIGHT,
     IF_D3DTEXTURE2,
+    IF_D3DVERTEXBUFFER7,
     IF_DSOUND,
     IF_DSBUFFER,
     IF_DS3DBUFFER,
@@ -156,6 +162,7 @@ enum ComKind : uint16_t {
     K_VIEWPORT,
     K_MATERIAL,
     K_LIGHT,
+    K_VERTEXBUFFER,
     K_DSOUND,
     K_DSBUFFER,
     K_DINPUT,
@@ -274,6 +281,13 @@ struct ComObj {
     bool owns_pixels = false;
     uint32_t texture_handle = 0; // non-zero once GetHandle was called
     uint32_t dc_handle = 0;      // pseudo HDC handed out by GetDC
+    uint32_t priority = 0;
+    uint32_t lod = 0;
+    struct PrivateData {
+        std::vector<uint8_t> data;
+        uint32_t flags = 0;
+    };
+    std::map<std::array<uint8_t, 16>, PrivateData> private_data;
 
     // --- K_PALETTE
     uint32_t pal_flags = 0;
@@ -285,7 +299,7 @@ struct ComObj {
 
     // --- K_D3DDEVICE
     uint32_t dev_d3d = 0;
-    uint32_t bound_texture = 0;       // Device3 retains its stage-zero texture object.
+    uint32_t bound_texture = 0;       // Device3/Device7 retains its stage-zero texture object.
     uint32_t texture_stage[32] = {0}; // Single advertised texture stage.
     uint32_t render_target = 0;       // surface id
     uint32_t current_viewport = 0;
@@ -295,6 +309,18 @@ struct ComObj {
     uint32_t light_state[D3D_LIGHTSTATE_MAX] = {0};
     float transform[D3DTRANSFORMSTATE_MAX][16] = {{0}};
     bool transform_set[D3DTRANSFORMSTATE_MAX] = {false};
+    uint32_t dev_vp_x = 0, dev_vp_y = 0, dev_vp_w = 0, dev_vp_h = 0;
+    float dev_vp_minz = 0.0f, dev_vp_maxz = 1.0f;
+    bool dev_vp_set = false;
+    uint8_t dev_material[68] = {0};
+    bool dev_material_set = false;
+    struct DevLight {
+        uint8_t data[104] = {0};
+        bool set = false;
+        bool enabled = false;
+    };
+    std::map<uint32_t, DevLight> dev_lights;
+    float dev_clip_planes[6][4] = {{0}};
 
     // --- K_VIEWPORT
     uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
@@ -306,6 +332,14 @@ struct ComObj {
     // --- K_MATERIAL / K_LIGHT: the guest's own record, kept verbatim.
     std::vector<uint8_t> blob;
     uint32_t handle = 0; // material handle the guest sees
+
+    // --- K_VERTEXBUFFER
+    uint32_t vb_caps = 0;
+    uint32_t vb_fvf = 0;
+    uint32_t vb_num_verts = 0;
+    uint32_t vb_stride = 0;
+    uint32_t vb_pixels = 0;
+    uint32_t vb_bytes = 0;
 
     // --- K_DSOUND
     uint32_t ds_coop = 0;
@@ -442,7 +476,7 @@ void com_set_qi_hook(ComKind kind, ComQiHook hook);
 
 // ---------------------------------------------------------------------------
 // COM classes: what ole32's CoCreateInstance can make. A module registers the
-// CLSID it serves with a constructor and the interface a request for
+// CLSID it serves with a constructor and a primary interface a request for
 // IID_IUnknown gets; CoCreateInstance hands out the requested interface when
 // the class's kind is bound to it and E_NOINTERFACE otherwise. Every other
 // class is REGDB_E_CLASSNOTREG, which the game sees as a missing component.

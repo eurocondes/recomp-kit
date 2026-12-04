@@ -1439,7 +1439,8 @@ void k_SetHandleCount(X86 *c) {
 }
 
 void k_OutputDebugStringA(X86 *c) {
-    LOGW("OutputDebugString: %s", gm_str(arg(c, 0)).c_str());
+    if (recomp_env("TRACE_DBG"))
+        LOGW("OutputDebugString: %s", gm_str(arg(c, 0)).c_str());
     set_eax(c, 0);
 }
 
@@ -1792,21 +1793,7 @@ void k_CreateMutexA(X86 *c) {
 
 // Gives up one level of ownership; at zero the mutex is free and a waiter can
 // take it. Releasing a mutex this thread does not own fails, as Windows does.
-void k_ReleaseMutex(X86 *c) {
-    HObj *o = handle_get(arg(c, 0), H_MUTEX);
-    if (!o || o->owner_tid != cur_thread_id()) {
-        set_last_error(288); // ERROR_NOT_OWNER
-        set_eax(c, 0);
-        return;
-    }
-    if (o->owner_recursion)
-        --o->owner_recursion;
-    if (!o->owner_recursion) {
-        o->owner_tid = 0;
-        sched_wake_all();
-    }
-    set_eax(c, 1);
-}
+void k_ReleaseMutex(X86 *c);
 
 void k_SetEvent(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_EVENT);
@@ -1897,6 +1884,8 @@ struct GuestThread {
     double deadline = 0.0;    // monotonic seconds
     uint32_t wait_result = 0; // what the wait returns once released
     double last_yield = 0.0;  // for the bounded scheduling checkpoint
+    uint32_t owned_mutexes = 0;  // number of H_MUTEX objects currently owned by this thread
+    uint32_t owned_critsecs = 0; // number of CRITICAL_SECTION objects currently owned by this thread
     jmp_buf exit_jmp;
     uint32_t exit_code = 0;
 };
@@ -2224,14 +2213,12 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
     }
 
     // The host has been serviced, or none is installed. Sleep interruptibly,
-    // capped so host events and deadlines are still re-examined.
-    double wait = until ? (until - sched_now()) : 1.0;
+    // capped so a delayed wakeup when awaiting the baton never stalls for 1s.
+    double wait = until ? (until - sched_now()) : 0.005;
     if (g_idle_waiter && threads()[me]->is_main)
         wait = std::min(wait, max_slice);
     if (wait <= 0.0)
         return;
-    if (wait > 1.0)
-        wait = 1.0;
     g_sched_cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
 }
 
@@ -2256,8 +2243,21 @@ struct Handoff {
 };
 Handoff g_handoffs[16];
 uint32_t g_handoff_count = 0;
+std::atomic<uint64_t> g_sched_main_wait_ns{0};
+std::atomic<uint64_t> g_sched_worker_run_ns{0};
+std::atomic<uint32_t> g_sched_frame_handoffs{0};
+uint64_t g_worker_baton_start_ns = 0;
 
 void record_handoff_locked(size_t from, size_t to, const char *why) {
+    uint64_t now_ns = os_monotonic_ns();
+    if (from != 0 && g_worker_baton_start_ns > 0 && now_ns >= g_worker_baton_start_ns) {
+        g_sched_worker_run_ns.fetch_add(now_ns - g_worker_baton_start_ns, std::memory_order_relaxed);
+        g_worker_baton_start_ns = 0;
+    }
+    if (to != 0) {
+        g_worker_baton_start_ns = now_ns;
+    }
+    g_sched_frame_handoffs.fetch_add(1, std::memory_order_relaxed);
     g_handoffs[g_handoff_count % 16] = Handoff{from, to, why};
     ++g_handoff_count;
 }
@@ -2370,6 +2370,14 @@ bool object_take(uint32_t h, uint32_t tid) {
     case H_MUTEX:
         was_abandoned = o->abandoned;
         o->abandoned = false;
+        if (o->owner_recursion == 0) {
+            for (GuestThread *gt : threads()) {
+                if (gt->id == tid) {
+                    ++gt->owned_mutexes;
+                    break;
+                }
+            }
+        }
         o->owner_tid = tid;
         ++o->owner_recursion;
         break;
@@ -2379,8 +2387,31 @@ bool object_take(uint32_t h, uint32_t tid) {
     return was_abandoned;
 }
 
+void k_ReleaseMutex(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_MUTEX);
+    if (!o || o->owner_tid != cur_thread_id()) {
+        set_last_error(288); // ERROR_NOT_OWNER
+        set_eax(c, 0);
+        return;
+    }
+    if (o->owner_recursion)
+        --o->owner_recursion;
+    if (!o->owner_recursion) {
+        o->owner_tid = 0;
+        GuestThread *me = cur_thread();
+        if (me->owned_mutexes > 0)
+            --me->owned_mutexes;
+        sched_wake_all();
+    }
+    set_eax(c, 1);
+}
+
 // A thread is ending. Every mutex it still owns becomes abandoned and free.
 void release_mutexes_of_locked(uint32_t tid) {
+    for (GuestThread *gt : threads()) {
+        if (gt->id == tid)
+            gt->owned_mutexes = 0;
+    }
     for (auto &kv : handles()) {
         HObj &o = kv.second;
         if (o.kind != H_MUTEX || o.owner_tid != tid)
@@ -2409,6 +2440,14 @@ void critsec_take(uint32_t cs, uint32_t tid) {
     if (!cs || !gm_valid(cs, 24))
         return;
     uint32_t rec = rd32(cs + CS_OFF_OWNER) == tid ? rd32(cs + CS_OFF_RECURSION) : 0;
+    if (rec == 0) {
+        for (GuestThread *gt : threads()) {
+            if (gt->id == tid) {
+                ++gt->owned_critsecs;
+                break;
+            }
+        }
+    }
     wr32(cs + CS_OFF_OWNER, tid);
     wr32(cs + CS_OFF_RECURSION, rec + 1);
     wr32(cs + CS_OFF_LOCK_COUNT, rec); // LockCount is recursion - 1
@@ -2651,7 +2690,12 @@ uint32_t guest_block(const char *why) {
         return 0x102;
     }
     me->last_yield = sched_now();
+    uint64_t t_wait0 = me->is_main ? os_monotonic_ns() : 0;
     sched_run_others_locked(me->index, why);
+    if (t_wait0) {
+        uint64_t dt = os_monotonic_ns() - t_wait0;
+        g_sched_main_wait_ns.fetch_add(dt, std::memory_order_relaxed);
+    }
     uint32_t r = me->wait_result;
     g_sched_m.unlock();
     if (g_exit_requested)
@@ -2681,11 +2725,16 @@ bool guest_yield() {
     size_t next = sched_next_runnable_locked(me->index);
     bool moved = next != NO_THREAD && next != me->index;
     if (moved) {
+        uint64_t t_wait0 = me->is_main ? os_monotonic_ns() : 0;
         g_baton = next;
         record_handoff_locked(me->index, next, "yield");
         g_sched_cv.notify_all();
         while (g_baton != me->index)
             sched_wait_locked(me->index, 0.0, HOST_IDLE_BATON_SLICE);
+        if (t_wait0) {
+            uint64_t dt = os_monotonic_ns() - t_wait0;
+            g_sched_main_wait_ns.fetch_add(dt, std::memory_order_relaxed);
+        }
     }
     g_sched_m.unlock();
     if (moved && g_exit_requested)
@@ -2746,6 +2795,15 @@ void guest_event_signal_from_host(uint32_t handle) {
 // treat the call as a wait. A host's blocking message waiter needs this: a
 // cooperative thread that sits in the waiter holds the baton, so the thread
 // that would post the message cannot run and the wait becomes a deadlock.
+void host_sched_take_stats(uint64_t *main_wait_ns, uint64_t *worker_run_ns, uint32_t *handoffs) {
+    if (main_wait_ns)
+        *main_wait_ns = g_sched_main_wait_ns.exchange(0, std::memory_order_relaxed);
+    if (worker_run_ns)
+        *worker_run_ns = g_sched_worker_run_ns.exchange(0, std::memory_order_relaxed);
+    if (handoffs)
+        *handoffs = g_sched_frame_handoffs.exchange(0, std::memory_order_relaxed);
+}
+
 bool host_guest_yield() {
     return guest_yield();
 }
@@ -2782,6 +2840,8 @@ void sched_checkpoint() {
     if (threads().size() < 2 || t_atomic)
         return;
     GuestThread *me = threads()[t_self];
+    if (!me->is_main && me->owned_mutexes > 0)
+        return;
     double now = sched_now();
     if (now - me->last_yield < SCHED_SLICE_SECONDS)
         return;
@@ -2926,6 +2986,8 @@ void sched_leave_critsec(uint32_t cs) {
     wr32(cs + CS_OFF_LOCK_COUNT, rec ? rec - 1 : 0xffffffffu);
     if (!rec) {
         wr32(cs + CS_OFF_OWNER, 0);
+        if (me->owned_critsecs > 0)
+            --me->owned_critsecs;
         g_sched_cv.notify_all();
     }
     g_sched_m.unlock();
@@ -3209,11 +3271,10 @@ void k_CreateThread(X86 *c) {
 
     const char *mode = recomp_env("CREATETHREAD");
     if (mode && strcmp(mode, "skip") == 0) {
-        LOGW("CreateThread(%08x): skipped (RECOMP_CREATETHREAD=skip)", start);
         handles()[h].thread_ran = true;
         handles()[h].exit_code = 0;
         if (ptid)
-            wr32(ptid, 0);
+            wr32(ptid, g_next_thread_id++);
         set_eax(c, h);
         return;
     }
@@ -4515,6 +4576,7 @@ void create_mutex_named(X86 *c, const std::string &name) {
     if (arg(c, 1)) { // bInitialOwner
         handles()[h].owner_tid = cur_thread_id();
         handles()[h].owner_recursion = 1;
+        ++cur_thread()->owned_mutexes;
     }
     handles()[h].object_name = name;
     set_last_error(ERROR_SUCCESS_);
@@ -4731,6 +4793,21 @@ void k_SleepEx(X86 *c) {
     set_eax(c, 0);
 }
 
+void k_GetShortPathNameA(X86 *c) {
+    std::string src = gm_str(arg(c, 0));
+    uint32_t dst = arg(c, 1), cch = arg(c, 2);
+    if (!dst || cch == 0) {
+        set_eax(c, (uint32_t)src.size() + 1);
+        return;
+    }
+    set_eax(c, gm_put_str(dst, src.c_str(), cch));
+}
+
+void k_InitializeCriticalSectionAndSpinCount(X86 *c) {
+    k_InitializeCriticalSection(c);
+    set_eax(c, 1);
+}
+
 const ImportShim g_kernel32_shims[] = {
     // memory
     {"KERNEL32.dll", "HeapCreate", 3, k_HeapCreate},
@@ -4848,7 +4925,9 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetDateFormatA", 6, nullptr},
     {"KERNEL32.dll", "GetTimeFormatA", 6, nullptr},
     {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, nullptr},
-    {"KERNEL32.dll", "GetLongPathNameA", 3, nullptr},
+    {"KERNEL32.dll", "GetLongPathNameA", 3, k_GetShortPathNameA},
+    {"KERNEL32.dll", "GetShortPathNameA", 3, k_GetShortPathNameA},
+    {"KERNEL32.dll", "InitializeCriticalSectionAndSpinCount", 2, k_InitializeCriticalSectionAndSpinCount},
     {"KERNEL32.dll", "GetOverlappedResult", 4, nullptr},
     {"KERNEL32.dll", "HeapValidate", 3, nullptr},
     {"KERNEL32.dll", "QueueUserAPC", 3, nullptr},

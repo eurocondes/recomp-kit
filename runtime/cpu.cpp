@@ -30,6 +30,7 @@ namespace {
 struct SetjmpRecord {
     uint32_t buf = 0;
     X86 saved{};
+    uint32_t fs0 = 0;
     jmp_buf env;
     bool armed = false;
     uint32_t profile_depth = 0;

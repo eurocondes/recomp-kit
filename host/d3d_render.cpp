@@ -839,6 +839,30 @@ struct D3DRenderer::Impl {
     HostCommandStorageStats storage_stats_{};
     std::vector<HostD3DVertex> vertex_scratch_;
     std::vector<uint8_t> upload_scratch_, mask_scratch_;
+    std::vector<uint8_t> writeback_bgra_, writeback_covered_;
+    std::vector<std::shared_ptr<OwnedTexture>> free_textures_;
+    std::vector<std::shared_ptr<OwnedTexture>> pending_free_textures_;
+    struct DecodedCacheKey {
+        uint32_t handle = 0;
+        uint32_t pixel_revision = 0;
+        uint64_t variant_hash = 0;
+        bool operator<(const DecodedCacheKey &o) const {
+            if (handle != o.handle)
+                return handle < o.handle;
+            if (pixel_revision != o.pixel_revision)
+                return pixel_revision < o.pixel_revision;
+            return variant_hash < o.variant_hash;
+        }
+    };
+    struct DecodedCacheEntry {
+        std::shared_ptr<OwnedTexture> texture;
+        bool alpha = false;
+        bool colorkey = false;
+        bool smallOpaqueTile = false;
+        uint64_t stamp = 0;
+    };
+    std::map<DecodedCacheKey, DecodedCacheEntry> decoded_cache_;
+    uint64_t decoded_clock_ = 0;
     struct ArgumentBuffer {
         gpu::Buffer buffer;
         uint64_t length = 0;
@@ -944,6 +968,7 @@ struct D3DRenderer::Impl {
                     float depth);
     void draw(const HostD3DDraw *cmd, uint32_t revision);
     std::shared_ptr<OwnedTexture> makeTexture(const HostD3DTexture *t, bool *alpha);
+    void recycleTexture(std::shared_ptr<OwnedTexture> &tex);
     std::shared_ptr<HDTexture> packTexture(uint64_t hash, int width, int height);
     void uploadTexture(const HostD3DTexture *t);
     void dropTexture(uint32_t handle, uint32_t revision);
@@ -1067,6 +1092,11 @@ D3DRenderer::Impl::~Impl() {
     for (int i = 0; i < kSceneSlots; ++i)
         releaseSlot(i);
     releaseMirror();
+    decoded_cache_.clear();
+    textures_.clear();
+    texture_current_.clear();
+    pending_free_textures_.clear();
+    free_textures_.clear();
     if (white_)
         device_->destroy(white_);
     for (auto &entry : argument_pool_)
@@ -1195,6 +1225,9 @@ void D3DRenderer::Impl::discard() {
     for (int i = 0; i < kSceneSlots; ++i)
         releaseSlot(i);
     releaseMirror();
+    decoded_cache_.clear();
+    pending_free_textures_.clear();
+    free_textures_.clear();
     for (auto &slot : slots_)
         slot = SceneSlot{};
     active_slot_ = -1;
@@ -1259,8 +1292,9 @@ void D3DRenderer::Impl::setRenderTarget(const HostD3DSurface *target) {
         }
     }
     // The guest owns those pixels between our visits, so the next draw reads
-    // them in before it adds to them.
-    if (!incremental_ || changed)
+    // them in before it adds to them. Do not clobber needs_upload_ mid-batch
+    // when the target did not change and gpu_dirty_ is already active.
+    if (changed || (!incremental_ && !gpu_dirty_))
         needs_upload_ = true;
 }
 
@@ -1268,6 +1302,16 @@ void D3DRenderer::Impl::setRenderTarget(const HostD3DSurface *target) {
 void D3DRenderer::Impl::uploadSurface() {
     if (!color_ || !staging_ || !target_pixels_ || !width_ || !height_)
         return;
+    const bool fast_bgra32 =
+        target_bpp_ == 32 && width_ == guest_width_ && height_ == guest_height_ &&
+        !target_has_palette_ &&
+        (target_rmask_ == 0xff0000u || target_rmask_ == 0) &&
+        (target_gmask_ == 0x00ff00u || target_gmask_ == 0) &&
+        (target_bmask_ == 0x0000ffu || target_bmask_ == 0);
+    if (fast_bgra32 && device_->upload(color_, {0, 0, width_, height_}, target_pixels_, target_pitch_)) {
+        needs_upload_ = pending_clear_color_ = false;
+        return;
+    }
     if (!cpu_surface_upload_) {
         endEncoding();
         beginCommand();
@@ -1329,8 +1373,25 @@ void D3DRenderer::Impl::uploadSurface() {
         return;
     }
     needs_upload_ = false;
-    std::vector<uint8_t> bgra((size_t)width_ * (size_t)height_ * 4);
+    auto &bgra = writeback_bgra_;
+    bgra.resize((size_t)width_ * (size_t)height_ * 4);
     const uint8_t *src = (const uint8_t *)target_pixels_;
+    if (target_bpp_ == 32 && target_rmask_ == 0x00ff0000u && target_gmask_ == 0x0000ff00u &&
+        target_bmask_ == 0x000000ffu && width_ == guest_width_ && height_ == guest_height_) {
+        for (int y = 0; y < height_; ++y) {
+            const uint32_t *in32 =
+                reinterpret_cast<const uint32_t *>(src + (size_t)y * (size_t)target_pitch_);
+            uint32_t *out32 = reinterpret_cast<uint32_t *>(bgra.data() + (size_t)y * (size_t)width_ * 4);
+            for (int x = 0; x < width_; ++x)
+                out32[x] = in32[x] | 0xff000000u;
+        }
+        device_->upload(staging_, {0, 0, width_, height_}, bgra.data(), width_ * 4);
+        endEncoding();
+        beginCommand();
+        device_->blit(command_, staging_, {0, 0, width_, height_}, color_, 0, 0);
+        pending_clear_color_ = false;
+        return;
+    }
     int rs_shift = 0, gs_shift = 0, bs_shift = 0;
     uint32_t rmax = 0, gmax = 0, bmax = 0;
     mask_shape(target_rmask_, &rs_shift, &rmax);
@@ -1441,29 +1502,40 @@ void D3DRenderer::Impl::legacyWriteBackPending() {
     // any EndScene would otherwise read.
     flush();
 
-    gpu::CommandBuffer cb = device_->begin();
-    device_->blit(cb, color_, {0, 0, width_, height_}, staging_, 0, 0);
-    device_->blit(cb, coverage_, {0, 0, width_, height_}, coverage_staging_, 0, 0);
-    host_present_track_command(cb);
-    device_->commit(cb);
-    assert(!host_d3d_appkit_pending());
-    device_->wait(cb);
-    if (device_->status(cb) == gpu::CommandStatus::Error) {
-        fprintf(stderr, "[host] legacy write-back GPU failure\n");
-        abort();
-    }
-
-    std::vector<uint8_t> bgra((size_t)width_ * (size_t)height_ * 4);
-    device_->readback(staging_, {0, 0, width_, height_}, bgra.data(), width_ * 4);
-    std::vector<uint8_t> covered((size_t)width_ * (size_t)height_);
-    device_->readback(coverage_staging_, {0, 0, width_, height_}, covered.data(), width_);
-
-    // How much of what the device produced is above black, measured from the
-    // pixels this write-back already has in hand. Sampling at a dump instead
-    // catches whichever frame the dump landed on, which for a target that is
-    // uploaded, drawn into and read back every frame is not the same question.
     size_t n = (size_t)width_ * (size_t)height_;
-    note_scene_nonblack(count_nonblack(bgra.data(), n), n);
+    auto &bgra = writeback_bgra_;
+    auto &covered = writeback_covered_;
+    bgra.resize(n * 4);
+    covered.resize(n);
+    if (!device_->readback(color_, {0, 0, width_, height_}, bgra.data(), width_ * 4) ||
+        !device_->readback(coverage_, {0, 0, width_, height_}, covered.data(), width_)) {
+        gpu::CommandBuffer cb = device_->begin();
+        device_->blit(cb, color_, {0, 0, width_, height_}, staging_, 0, 0);
+        device_->blit(cb, coverage_, {0, 0, width_, height_}, coverage_staging_, 0, 0);
+        host_present_track_command(cb);
+        device_->commit(cb);
+        assert(!host_d3d_appkit_pending());
+        device_->wait(cb);
+        if (device_->status(cb) == gpu::CommandStatus::Error) {
+            fprintf(stderr, "[host] legacy write-back GPU failure\n");
+            abort();
+        }
+        device_->readback(staging_, {0, 0, width_, height_}, bgra.data(), width_ * 4);
+        device_->readback(coverage_staging_, {0, 0, width_, height_}, covered.data(), width_);
+    }
+    if (!pending_free_textures_.empty()) {
+        for (auto &tex : pending_free_textures_) {
+            if (tex && tex.use_count() == 1 && free_textures_.size() < 256)
+                free_textures_.push_back(std::move(tex));
+        }
+        pending_free_textures_.clear();
+    }
+    if (g_peak_nonblack == 0.0)
+        note_scene_nonblack(count_nonblack(bgra.data(), n), n);
+    const uint8_t *bgra_ptr = bgra.data();
+    const uint8_t *cov_ptr = covered.data();
+    const size_t bgra_stride = (size_t)width_ * 4;
+    const size_t cov_stride = (size_t)width_;
 
     int w = width_, h = height_;
     uint8_t *dst = (uint8_t *)target_pixels_;
@@ -1475,10 +1547,21 @@ void D3DRenderer::Impl::legacyWriteBackPending() {
     if (target_bpp_ == 8 && target_has_palette_ && !index_cache_valid_)
         rebuildIndexCache();
 
+    const bool fast_bgra32 = (target_bpp_ == 32 && target_rmask_ == 0x00ff0000u &&
+                              target_gmask_ == 0x0000ff00u && target_bmask_ == 0x000000ffu);
     for (int y = 0; y < h; ++y) {
-        const uint8_t *row = bgra.data() + (size_t)y * (size_t)width_ * 4;
-        const uint8_t *mask = covered.data() + (size_t)y * (size_t)width_;
+        const uint8_t *row = bgra_ptr + (size_t)y * bgra_stride;
+        const uint8_t *mask = cov_ptr + (size_t)y * cov_stride;
         uint8_t *out = dst + (size_t)y * (size_t)target_pitch_;
+        if (fast_bgra32) {
+            const uint32_t *row32 = reinterpret_cast<const uint32_t *>(row);
+            uint32_t *out32 = reinterpret_cast<uint32_t *>(out);
+            for (int x = 0; x < w; ++x) {
+                if (mask[x])
+                    out32[x] = row32[x] & 0x00ffffffu;
+            }
+            continue;
+        }
         for (int x = 0; x < w; ++x) {
             // A pixel the device never drew keeps the exact bytes the guest
             // wrote. Converting it to RGB and back would not return the same
@@ -2868,17 +2951,33 @@ std::shared_ptr<OwnedTexture> D3DRenderer::Impl::makeTexture(const HostD3DTextur
     // texture, and the device keeps it alive until they finish. Replacing the
     // bytes in place would change what those earlier draws sample.
     int levels = 1;
-    for (int d = t->width > t->height ? t->width : t->height; d > 1; d >>= 1)
-        ++levels;
-    auto owned = std::make_shared<OwnedTexture>();
-    owned->device = device_;
-    owned->width = t->width;
-    owned->height = t->height;
-    owned->levels = levels;
-    owned->texture = device_->create_texture(
-        {t->width, t->height, gpu::Format::RGBA8, gpu::UsageSampled | gpu::UsageCpu, levels});
-    if (!owned->texture)
-        return nullptr;
+    if (mods_display_filtering() > 0) {
+        for (int d = t->width > t->height ? t->width : t->height; d > 1; d >>= 1)
+            ++levels;
+    }
+    std::shared_ptr<OwnedTexture> owned;
+    if (host_d3d_legacy_writeback() && !host_present_running()) {
+        for (size_t i = free_textures_.size(); i-- > 0;) {
+            auto &cand = free_textures_[i];
+            if (cand && cand->width == t->width && cand->height == t->height &&
+                cand->levels == levels) {
+                owned = std::move(cand);
+                free_textures_.erase(free_textures_.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+    }
+    if (!owned) {
+        owned = std::make_shared<OwnedTexture>();
+        owned->device = device_;
+        owned->width = t->width;
+        owned->height = t->height;
+        owned->levels = levels;
+        owned->texture = device_->create_texture(
+            {t->width, t->height, gpu::Format::RGBA8, gpu::UsageSampled | gpu::UsageCpu, levels});
+        if (!owned->texture)
+            return nullptr;
+    }
     device_->upload(owned->texture, {0, 0, t->width, t->height}, rgba.data(), t->width * 4);
     if (levels > 1) {
         // The device advertises the mip filters, so the levels have to exist.
@@ -2890,6 +2989,13 @@ std::shared_ptr<OwnedTexture> D3DRenderer::Impl::makeTexture(const HostD3DTextur
     ++g_total_textures;
     host_stats_note_upload((uint32_t)rgba.size());
     return owned;
+}
+
+void D3DRenderer::Impl::recycleTexture(std::shared_ptr<OwnedTexture> &tex) {
+    if (!tex || !host_d3d_legacy_writeback() || host_present_running())
+        return;
+    if (tex.use_count() == 1 && (free_textures_.size() + pending_free_textures_.size()) < 256)
+        pending_free_textures_.push_back(std::move(tex));
 }
 
 std::shared_ptr<HDTexture> D3DRenderer::Impl::packTexture(uint64_t hash, int width, int height) {
@@ -2948,6 +3054,31 @@ std::shared_ptr<HDTexture> D3DRenderer::Impl::packTexture(uint64_t hash, int wid
     return resource;
 }
 
+static uint64_t compute_texture_variant_hash(const HostD3DTexture &t) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix64 = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix64(((uint64_t)(uint32_t)t.width << 32) | (uint32_t)t.height);
+    mix64(((uint64_t)(uint32_t)t.bpp << 32) | (uint32_t)t.has_colorkey);
+    mix64(((uint64_t)t.rmask << 32) | t.gmask);
+    mix64(((uint64_t)t.bmask << 32) | t.amask);
+    if (t.has_colorkey)
+        mix64(((uint64_t)t.colorkey_lo << 32) | t.colorkey_hi);
+    if (t.bpp <= 8) {
+        if (t.palette) {
+            for (size_t i = 0; i < 256; i += 2) {
+                uint64_t pair = ((uint64_t)t.palette[i] << 32) | t.palette[i + 1];
+                mix64(pair);
+            }
+        } else {
+            mix64(0x9e3779b97f4a7c15ull);
+        }
+    }
+    return h;
+}
+
 // Upload a validated texture revision while retaining the original and optional replacement.
 // Existing leased revisions are immutable; material detail is restricted to eligible terrain.
 void D3DRenderer::Impl::uploadTexture(const HostD3DTexture *t) {
@@ -2956,6 +3087,41 @@ void D3DRenderer::Impl::uploadTexture(const HostD3DTexture *t) {
     auto existing = textures_.find(tex_key(t->handle, t->revision));
     if (existing != textures_.end() && (t->revision || existing->second.leases))
         return;
+
+    const bool use_decoded_cache =
+        !t->original && t->bpp == 8 && t->pixel_revision != 0 && !t->content_hash;
+    uint64_t variant_hash = 0;
+    if (use_decoded_cache) {
+        for (auto it = decoded_cache_.lower_bound({t->handle, 0, 0});
+             it != decoded_cache_.end() && it->first.handle == t->handle;) {
+            if (it->first.pixel_revision != t->pixel_revision) {
+                recycleTexture(it->second.texture);
+                it = decoded_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        variant_hash = compute_texture_variant_hash(*t);
+        auto hit = decoded_cache_.find({t->handle, t->pixel_revision, variant_hash});
+        if (hit != decoded_cache_.end() && hit->second.texture) {
+            hit->second.stamp = ++decoded_clock_;
+            TexEntry &e = textures_[tex_key(t->handle, t->revision)];
+            e.texture = hit->second.texture;
+            e.alpha = hit->second.alpha;
+            e.colorkey = hit->second.colorkey;
+            e.smallOpaqueTile = hit->second.smallOpaqueTile;
+            e.enhanced.reset();
+            uint32_t was = 0;
+            auto cur = texture_current_.find(t->handle);
+            if (cur != texture_current_.end())
+                was = cur->second;
+            texture_current_[t->handle] = t->revision;
+            if (was != t->revision)
+                dropTexture(t->handle, was);
+            return;
+        }
+    }
+
     bool alpha = false;
     auto base = makeTexture(t->original ? t->original : t, &alpha);
     if (!base)
@@ -2977,6 +3143,30 @@ void D3DRenderer::Impl::uploadTexture(const HostD3DTexture *t) {
                         source.rmask == 0xf800 && source.gmask == 0x07e0 &&
                         source.bmask == 0x001f &&
                         !gradient_tile(upload_scratch_.data(), source.width, source.height);
+    if (use_decoded_cache) {
+        constexpr size_t kMaxDecodedCacheEntries = 2048;
+        if (decoded_cache_.size() >= kMaxDecodedCacheEntries) {
+            auto victim = decoded_cache_.end();
+            for (auto it = decoded_cache_.begin(); it != decoded_cache_.end(); ++it) {
+                if (victim == decoded_cache_.end() || it->second.stamp < victim->second.stamp) {
+                    victim = it;
+                }
+            }
+            if (victim != decoded_cache_.end()) {
+                recycleTexture(victim->second.texture);
+                decoded_cache_.erase(victim);
+            }
+        }
+        if (decoded_cache_.size() < kMaxDecodedCacheEntries) {
+            DecodedCacheEntry ce;
+            ce.texture = base;
+            ce.alpha = e.alpha;
+            ce.colorkey = e.colorkey;
+            ce.smallOpaqueTile = e.smallOpaqueTile;
+            ce.stamp = ++decoded_clock_;
+            decoded_cache_[{t->handle, t->pixel_revision, variant_hash}] = std::move(ce);
+        }
+    }
     if (t->original) {
         const uint64_t bytes =
             pop_hd::mip_bytes(t->width, t->height, pop_hd::mip_levels(t->width, t->height));
@@ -3022,6 +3212,7 @@ void D3DRenderer::Impl::dropTexture(uint32_t handle, uint32_t revision) {
     auto cur = texture_current_.find(handle);
     if (cur != texture_current_.end() && cur->second == revision)
         return;
+    recycleTexture(it->second.texture);
     textures_.erase(it);
 }
 
@@ -3029,10 +3220,16 @@ void D3DRenderer::Impl::destroyTexture(uint32_t handle) {
     // The handle is gone, but a frame still holding one of its revisions is
     // not: those stay until the frame retires, and only then are dropped.
     texture_current_.erase(handle);
+    for (auto it = decoded_cache_.lower_bound({handle, 0, 0});
+         it != decoded_cache_.end() && it->first.handle == handle;) {
+        recycleTexture(it->second.texture);
+        it = decoded_cache_.erase(it);
+    }
     for (auto it = textures_.begin(); it != textures_.end();) {
-        if ((uint32_t)(it->first >> 32) == handle && !it->second.leases)
+        if ((uint32_t)(it->first >> 32) == handle && !it->second.leases) {
+            recycleTexture(it->second.texture);
             it = textures_.erase(it);
-        else
+        } else
             ++it;
     }
 }

@@ -33,5 +33,6 @@ struct HeapStats {
     uint64_t total_frees;
 };
 HeapStats heap_stats();
+uint64_t heap_free_bytes();
 // Walks the block list and returns an error string, or "" when consistent.
 std::string heap_check();

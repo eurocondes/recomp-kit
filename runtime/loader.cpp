@@ -259,7 +259,12 @@ bool patch_iat(const std::vector<uint8_t> &file, size_t opt_off, uint16_t opt_ma
             // DLLs can import code AND data from the executable. Both slots
             // must hold the original guest address, not a host trampoline or
             // a separately allocated copy of an exported global.
-            if (const LoaderModule *module = loader_module_named(dll.c_str())) {
+            if (LoaderModule *module = loader_module_named(dll.c_str())) {
+                if (g_base == loader_image_base() && module->base != loader_image_base()) {
+                    module->attached = true;
+                    if (!module->load_refs)
+                        module->load_refs = 1;
+                }
                 uint32_t address = (t & 0x80000000u)
                                        ? loader_module_export_ordinal(*module, t & 0xffff)
                                        : loader_module_export(*module, namebuf);
@@ -749,11 +754,14 @@ bool loader_load(const char *exe_path) {
         }
     }
 
-    if (!patch_iat(file, opt_off, opt_magic, g_base, g_size))
-        return false;
+    // Load auxiliary modules before patching the main executable's IAT so that
+    // static imports from the EXE into an auxiliary DLL (e.g. dinerdash2.exe -> pflib.dll)
+    // resolve directly to the auxiliary module's guest export addresses.
     for (uint32_t i = 0; i < RECOMP_AUX_MODULE_COUNT; ++i)
         if (!load_aux_module(g_aux_specs[i]))
             return false;
+    if (!patch_iat(file, opt_off, opt_magic, g_base, g_size))
+        return false;
 
     if (g_entry != LOADER_EXPECTED_ENTRY)
         LOGW("entry point is %08x, expected %08x", g_entry, LOADER_EXPECTED_ENTRY);
@@ -849,6 +857,20 @@ void run_entry(X86 *c) {
             ++count;
         }
         LOGV("ran %u TLS process-attach callbacks", count);
+        for (LoaderModule &m : g_aux) {
+            if (m.attached && m.entry && recomp_module_lookup(m.entry) >= 0) {
+                uint32_t esp = c->r[R_ESP];
+                wr32(esp - 4, 1);  // lpReserved (non-NULL = static load)
+                wr32(esp - 8, 1);  // DLL_PROCESS_ATTACH
+                wr32(esp - 12, m.base);
+                wr32(esp - 16, GUEST_RETURN_SENTINEL);
+                c->r[R_ESP] = esp - 16;
+                c->eip = m.entry;
+                recomp_run(c, m.entry);
+                c->r[R_ESP] = esp;
+                LOGV("ran static DllMain %08x for %s (eax=%08x)", m.entry, m.name.c_str(), c->r[R_EAX]);
+            }
+        }
         c->eip = g_entry;
         recomp_run(c, g_entry);
     } else

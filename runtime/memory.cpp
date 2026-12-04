@@ -296,10 +296,13 @@ struct Blk {
 };
 
 // Every block in address order, plus an index of just the free ones so that
-// first fit walks free blocks instead of the whole heap.
+// allocation finds a fitting block in O(log F) by size instead of scanning
+// thousands of small fragmented holes from the bottom of the heap.
 std::map<uint32_t, Blk> *g_blocks = nullptr;
 std::set<uint32_t> *g_free = nullptr;
+std::set<std::pair<uint32_t, uint32_t>> *g_free_by_size = nullptr;
 uint64_t g_total_allocs = 0, g_total_frees = 0;
+uint64_t g_free_bytes_cur = 0;
 
 inline uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + a - 1) & ~(a - 1);
@@ -313,17 +316,36 @@ inline bool size_is_sane(uint32_t size) {
     return size <= HEAP_ARENA_BYTES;
 }
 
+inline void free_index_insert(uint32_t addr, uint32_t size) {
+    if (g_free->insert(addr).second) {
+        g_free_by_size->insert({size, addr});
+        g_free_bytes_cur += size;
+    }
+}
+
+inline void free_index_erase(uint32_t addr, uint32_t size) {
+    if (g_free->erase(addr)) {
+        g_free_by_size->erase({size, addr});
+        if (g_free_bytes_cur >= size)
+            g_free_bytes_cur -= size;
+        else
+            g_free_bytes_cur = 0;
+    }
+}
+
 // Records a block, keeping the free index in step.
 void put_block(uint32_t addr, uint32_t size, uint32_t req, bool used) {
+    auto existing = g_blocks->find(addr);
+    if (existing != g_blocks->end() && !existing->second.used)
+        free_index_erase(existing->first, existing->second.size);
     (*g_blocks)[addr] = Blk{size, req, used};
-    if (used)
-        g_free->erase(addr);
-    else
-        g_free->insert(addr);
+    if (!used)
+        free_index_insert(addr, size);
 }
 
 void drop_block(std::map<uint32_t, Blk>::iterator it) {
-    g_free->erase(it->first);
+    if (!it->second.used)
+        free_index_erase(it->first, it->second.size);
     g_blocks->erase(it);
 }
 
@@ -332,8 +354,12 @@ void heap_reset() {
         g_blocks = new std::map<uint32_t, Blk>();
     if (!g_free)
         g_free = new std::set<uint32_t>();
+    if (!g_free_by_size)
+        g_free_by_size = new std::set<std::pair<uint32_t, uint32_t>>();
     g_blocks->clear();
     g_free->clear();
+    g_free_by_size->clear();
+    g_free_bytes_cur = 0;
     put_block(HEAP_BASE, HEAP_LIMIT - HEAP_BASE, 0, false);
     g_total_allocs = g_total_frees = 0;
 }
@@ -369,10 +395,15 @@ void mem_shutdown() {
         delete g_free;
         g_free = nullptr;
     }
+    if (g_free_by_size) {
+        delete g_free_by_size;
+        g_free_by_size = nullptr;
+    }
+    g_free_bytes_cur = 0;
 }
 
 uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
-    if (!g_blocks)
+    if (!g_blocks || !g_free_by_size)
         return 0;
     if (!size_is_sane(size)) {
         LOGW("heap_alloc: refusing a %u byte request, the arena is %u bytes", size,
@@ -406,7 +437,8 @@ uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
         align = 16;
     uint32_t need = align_up(size ? size : 1, 16);
 
-    for (uint32_t start : *g_free) {
+    for (auto fit = g_free_by_size->lower_bound({need, 0}); fit != g_free_by_size->end(); ++fit) {
+        uint32_t start = fit->second;
         auto it = g_blocks->find(start);
         if (it == g_blocks->end() || it->second.used)
             continue; // index out of step
@@ -458,37 +490,35 @@ bool heap_free(uint32_t addr) {
         LOGW("heap_free: %08x is not a live allocation", addr);
         return false;
     }
-    it->second.used = false;
-    it->second.req = 0;
     ++g_total_frees;
-
-    // RECOMP_HEAP_QUARANTINE=1 retires a block instead of returning it: the
-    // address is never handed out again, and no neighbour absorbs it either.
-    // A guest that goes on using memory it has already freed then reads its
-    // own dead object rather than whatever was allocated over the top of it,
-    // which is the difference between a fault that names the culprit and one
-    // that does not. Off by default, and a run with it on gives up every byte
-    // it frees, so it is a diagnostic rather than a way to play.
     static const bool quarantine = recomp_env("HEAP_QUARANTINE") != nullptr;
-    if (quarantine)
+    if (quarantine) {
+        it->second.used = false;
+        it->second.req = 0;
         return true;
-    g_free->insert(addr);
+    }
+
+    uint32_t merged_addr = it->first;
+    uint32_t merged_size = it->second.size;
 
     // Coalesce with the following block.
     auto next = std::next(it);
     if (next != g_blocks->end() && !next->second.used &&
-        next->first == it->first + it->second.size) {
-        it->second.size += next->second.size;
+        next->first == merged_addr + merged_size) {
+        merged_size += next->second.size;
         drop_block(next);
     }
     // Coalesce with the preceding block.
     if (it != g_blocks->begin()) {
         auto prev = std::prev(it);
-        if (!prev->second.used && prev->first + prev->second.size == it->first) {
-            prev->second.size += it->second.size;
-            drop_block(it);
+        if (!prev->second.used && prev->first + prev->second.size == merged_addr) {
+            merged_addr = prev->first;
+            merged_size += prev->second.size;
+            drop_block(prev);
         }
     }
+    drop_block(it);
+    put_block(merged_addr, merged_size, 0, false);
     return true;
 }
 
@@ -557,6 +587,10 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
         memset(g_mem + fresh + copy, 0, new_size - copy);
     heap_free(addr);
     return fresh;
+}
+
+uint64_t heap_free_bytes() {
+    return g_free_bytes_cur;
 }
 
 HeapStats heap_stats() {

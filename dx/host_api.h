@@ -157,6 +157,7 @@ struct HostD3DTexture {
     // both descriptors are consumed synchronously, never pointer-retained.
     const HostD3DTexture *original;
     uint64_t content_hash; // includes format masks/key; stable pack identity
+    uint32_t pixel_revision; // advances only on pixel/storage writes, not palette swaps
 };
 void host_d3d_texture(const HostD3DTexture *tex);
 void host_d3d_texture_destroyed(uint32_t handle);

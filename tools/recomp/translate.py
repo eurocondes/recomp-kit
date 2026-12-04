@@ -297,9 +297,12 @@ GUEST_SHIM_END = 0x10000000
 # call into runtime/intrinsics.h.
 INTRINSIC_LONGJMP = 0x0055DB78          # _longjmp
 INTRINSIC_SETJMP  = 0x0055DAFC          # __setjmp3, buffer at ESP+4
+INTRINSIC_SETJMPS = frozenset((INTRINSIC_SETJMP, 0x1009C454))
 INTRINSIC_BODY = {
     INTRINSIC_LONGJMP: "recomp_longjmp(c);",
     INTRINSIC_SETJMP:  "recomp_setjmp(c);",   # single-call fallback, indirect only
+    0x1009C3D8:        "recomp_longjmp(c);",  # pflib.dll!_longjmp
+    0x1009C454:        "recomp_setjmp(c);",   # pflib.dll!__setjmp3
 }
 
 # --------------------------------------------------------------- registers --
@@ -820,46 +823,7 @@ def flag_effect(insn):
 
 class Image(object):
     def __init__(self, path):
-        import pefile
-        pe = pefile.PE(path, fast_load=True)
-        self.base = pe.OPTIONAL_HEADER.ImageBase
-        self.size = pe.OPTIONAL_HEADER.SizeOfImage
-        data = pe.get_memory_mapped_image()
-        # get_memory_mapped_image() stops at the last section's raw end, which
-        # is short of SizeOfImage; the architectural image runs to
-        # base + SizeOfImage (0xd4c000 here) and those bytes read as zero.
-        if len(data) < self.size:
-            data = data + bytes(self.size - len(data))
-        self.data = data[:self.size]
-        self.end = self.base + self.size
-        rel = pe.OPTIONAL_HEADER.DATA_DIRECTORY[5]      # IMAGE_DIRECTORY_BASERELOC
-        self.reloc_dir = (rel.VirtualAddress, rel.Size)
-        #: Import address table slots by address, as the imported name.
-        #: noreturn_callees_from reads it to see that a function ending in
-        #: RaiseException - MSVC's _CxxThrowException - does not return, and
-        #: so that what a compiler put after a throw, such as a switch table,
-        #: is not decoded as code.
-        self.iat_names = {}
-        try:
-            pe.parse_data_directories(directories=[
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-            for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
-                for imp in entry.imports:
-                    if imp.name:
-                        self.iat_names[imp.address] = imp.name.decode("ascii", "replace")
-        except Exception:                 # a malformed table only loses names
-            pass
-        pe.close()
-        # Section map: executable ranges are where code can live, initialized
-        # data is where a pointer to it can be stored.  .reloc is the
-        # relocation table and .rsrc is resource blobs; neither is data the
-        # program dereferences, and both produce nothing but false matches.
         self.recover_errors = []
-        #: Callees that never return, as the listings show them: a function
-        #: whose listing ends on `CALL x` was cut there by Ghidra because x
-        #: does not come back (`__CxxThrowException`, `exit`).  Recovery ends a
-        #: block at such a call instead of decoding the padding and jump table
-        #: that follow it.  Filled in by the driver once the listings are read.
         self.noreturn_callees = set()
         self.string_candidates = set()
         self.thunk_candidates = set()
@@ -867,14 +831,84 @@ class Image(object):
         self.interior_candidates = set()
         self.exec_ranges = []
         self.data_ranges = []
-        for sec in pe.sections:
-            name = sec.Name.rstrip(b"\0").decode("ascii", "replace")
-            lo = self.base + sec.VirtualAddress
-            hi = lo + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
-            if sec.Characteristics & 0x20000000:
-                self.exec_ranges.append((lo, hi, name))
-            if (sec.Characteristics & 0x40) and name not in (".reloc", ".rsrc"):
-                self.data_ranges.append((lo, hi, name))
+        self.iat_names = {}
+        try:
+            import pefile
+            pe = pefile.PE(path, fast_load=True)
+            self.base = pe.OPTIONAL_HEADER.ImageBase
+            self.size = pe.OPTIONAL_HEADER.SizeOfImage
+            data = pe.get_memory_mapped_image()
+            if len(data) < self.size:
+                data = data + bytes(self.size - len(data))
+            self.data = data[:self.size]
+            self.end = self.base + self.size
+            rel = pe.OPTIONAL_HEADER.DATA_DIRECTORY[5]
+            self.reloc_dir = (rel.VirtualAddress, rel.Size)
+            try:
+                pe.parse_data_directories(directories=[
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+                for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []):
+                    for imp in entry.imports:
+                        if imp.name:
+                            self.iat_names[imp.address] = imp.name.decode("ascii", "replace")
+            except Exception:
+                pass
+            for sec in pe.sections:
+                name = sec.Name.rstrip(b"\0").decode("ascii", "replace")
+                lo = self.base + sec.VirtualAddress
+                hi = lo + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+                if sec.Characteristics & 0x20000000:
+                    self.exec_ranges.append((lo, hi, name))
+                if (sec.Characteristics & 0x40) and name not in (".reloc", ".rsrc"):
+                    self.data_ranges.append((lo, hi, name))
+            pe.close()
+        except ImportError:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+            nsec = struct.unpack_from("<H", raw, pe_off + 6)[0]
+            optsz = struct.unpack_from("<H", raw, pe_off + 20)[0]
+            opt = pe_off + 24
+            self.base = struct.unpack_from("<I", raw, opt + 28)[0]
+            self.size = struct.unpack_from("<I", raw, opt + 56)[0]
+            hdrsz = struct.unpack_from("<I", raw, opt + 60)[0]
+            img = bytearray(self.size)
+            img[:min(hdrsz, len(raw))] = raw[:min(hdrsz, len(raw))]
+            sec_off = opt + optsz
+            for i in range(nsec):
+                s = sec_off + i * 40
+                name = raw[s:s + 8].rstrip(b"\0").decode("ascii", "replace")
+                vsize, rva, rawsz, rawptr = struct.unpack_from("<IIII", raw, s + 8)
+                chars = struct.unpack_from("<I", raw, s + 36)[0]
+                copy = min(vsize, rawsz) if vsize else rawsz
+                if rawptr and copy:
+                    img[rva:rva + copy] = raw[rawptr:rawptr + copy]
+                lo = self.base + rva
+                hi = lo + max(vsize, rawsz)
+                if chars & 0x20000000:
+                    self.exec_ranges.append((lo, hi, name))
+                if (chars & 0x40) and name not in (".reloc", ".rsrc"):
+                    self.data_ranges.append((lo, hi, name))
+            self.data = bytes(img)
+            self.end = self.base + self.size
+            self.reloc_dir = struct.unpack_from("<II", raw, opt + 96 + 5 * 8)
+            imp_rva, imp_sz = struct.unpack_from("<II", raw, opt + 96 + 1 * 8)
+            if imp_rva and imp_sz:
+                for d in range(imp_rva, min(self.size - 20, imp_rva + imp_sz), 20):
+                    ilt, _, _, nrva, iat = struct.unpack_from("<5I", self.data, d)
+                    if not ilt and not nrva and not iat:
+                        break
+                    lrva = ilt or iat
+                    for k in range(0, 8192, 4):
+                        if lrva + k + 4 > self.size:
+                            break
+                        t = struct.unpack_from("<I", self.data, lrva + k)[0]
+                        if not t:
+                            break
+                        if not (t & 0x80000000) and t + 2 < self.size:
+                            end = self.data.find(b"\0", t + 2)
+                            if end != -1:
+                                self.iat_names[self.base + iat + k] = self.data[t + 2:end].decode("ascii", "replace")
         try:
             import capstone
             self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
@@ -3178,7 +3212,7 @@ class Translator(object):
             if ins.ops and ins.ops[0].startswith("0x"):
                 t = int(ins.ops[0], 16)
                 L.append("c->r[4] -= 4; wr32(c->r[4], %s);" % hexlit(nxt))
-                if t == INTRINSIC_SETJMP:
+                if t in INTRINSIC_SETJMPS:
                     # The host jmp_buf has to belong to a frame that is still
                     # live when _longjmp fires, so setjmp is taken here rather
                     # than inside the runtime (runtime/intrinsics.h).
@@ -3497,7 +3531,7 @@ class Translator(object):
             return  # a translator built without bytes, as the unit tests are
         if self.image.base <= t < self.image.end:
             return
-        if GUEST_SHIM_BASE <= t < GUEST_SHIM_END or t == INTRINSIC_SETJMP:
+        if GUEST_SHIM_BASE <= t < GUEST_SHIM_END or t in INTRINSIC_SETJMPS:
             return
         raise TranslateError("call to %08x, which is outside the image" % t)
 

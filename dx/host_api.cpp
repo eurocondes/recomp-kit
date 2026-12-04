@@ -164,11 +164,15 @@ DirtyRects subtract(const DirtyRects &from, HostDirtyRect cut) {
 } // namespace
 extern "C" {
 int host_d3d_legacy_writeback(void) {
-    const char *v = recomp_env("LEGACY_WRITEBACK");
-    return v && !strcmp(v, "1");
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = recomp_env("LEGACY_WRITEBACK");
+        cached = (v && !strcmp(v, "0")) ? 0 : 1;
+    }
+    return cached;
 }
 void host_d3d_mark_dirty(uint32_t s, uint32_t g, HostDirtyRect r) {
-    if (!s || !nonempty(r))
+    if (host_d3d_legacy_writeback() || !s || !nonempty(r))
         return;
     auto &regions = dirty_regions[{s, g}];
     // A draw inside an already-dirty island adds no pixels to the union.
@@ -181,6 +185,11 @@ void host_d3d_mark_dirty(uint32_t s, uint32_t g, HostDirtyRect r) {
     regions.push_back(r);
 }
 int host_d3d_dirty_rect(uint32_t s, uint32_t g, HostDirtyRect *out) {
+    if (host_d3d_legacy_writeback()) {
+        if (out)
+            *out = {};
+        return 0;
+    }
     auto it = dirty_regions.find({s, g});
     if (out)
         *out = {};
@@ -198,6 +207,8 @@ int host_d3d_dirty_rect(uint32_t s, uint32_t g, HostDirtyRect *out) {
     return 1;
 }
 void host_d3d_clean_pixels(uint32_t s, uint32_t g, HostDirtyRect r) {
+    if (host_d3d_legacy_writeback())
+        return;
     auto it = dirty_regions.find({s, g});
     if (it == dirty_regions.end())
         return;
@@ -209,6 +220,8 @@ int host_d3d_make_coherent(const HostD3DSurface *s, uint32_t g, const HostDirtyR
                            HostReadReason why) {
     if (!s || !s->pixels || why < 0 || why >= HOST_READ_REASON_COUNT)
         return -1;
+    if (host_d3d_legacy_writeback())
+        return 1;
     HostDirtyRect bounds{0, 0, s->width, s->height};
     auto request = rect ? intersect(*rect, bounds) : bounds;
     DirtyRects read;

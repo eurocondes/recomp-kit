@@ -47,11 +47,131 @@ inline bool texture_decode_rgba(const HostD3DTexture &t, std::vector<uint8_t> &r
             bm = 0xff;
         }
     }
-    for (int y = 0; y < t.height; ++y)
-        for (int x = 0; x < t.width; ++x) {
-            uint32_t raw =
-                texture_raw(static_cast<const uint8_t *>(t.pixels) + size_t(y) * t.pitch, x, t.bpp);
-            uint8_t *out = rgba.data() + (size_t(y) * t.width + x) * 4;
+    const uint8_t *base = static_cast<const uint8_t *>(t.pixels);
+    uint32_t *dst32 = reinterpret_cast<uint32_t *>(rgba.data());
+    const int w = t.width;
+    const int h = t.height;
+    const bool has_ck = t.has_colorkey;
+    const uint32_t ck_lo = t.colorkey_lo;
+    const uint32_t ck_hi = t.colorkey_hi;
+
+    // Fast path 1: 32-bit BGRA8 / BGRX8 (0x00ff0000, 0x0000ff00, 0x000000ff)
+    if (t.bpp == 32 && rm == 0x00ff0000u && gm == 0x0000ff00u && bm == 0x000000ffu &&
+        (t.amask == 0xff000000u || t.amask == 0u)) {
+        const uint32_t force_alpha = (t.amask == 0u) ? 0xff000000u : 0u;
+        uint32_t alpha_and = 0xff000000u;
+        if (!has_ck) {
+            for (int y = 0; y < h; ++y) {
+                const uint32_t *src_row =
+                    reinterpret_cast<const uint32_t *>(base + size_t(y) * t.pitch);
+                uint32_t *out_row = dst32 + size_t(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t raw = src_row[x];
+                    const uint32_t px = ((raw & 0xff00ff00u) | ((raw >> 16) & 0xffu) |
+                                         ((raw & 0xffu) << 16)) |
+                                        force_alpha;
+                    out_row[x] = px;
+                    alpha_and &= px;
+                }
+            }
+        } else {
+            for (int y = 0; y < h; ++y) {
+                const uint32_t *src_row =
+                    reinterpret_cast<const uint32_t *>(base + size_t(y) * t.pitch);
+                uint32_t *out_row = dst32 + size_t(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t raw = src_row[x];
+                    uint32_t px = ((raw & 0xff00ff00u) | ((raw >> 16) & 0xffu) |
+                                   ((raw & 0xffu) << 16)) |
+                                  force_alpha;
+                    if (raw >= ck_lo && raw <= ck_hi)
+                        px &= 0x00ffffffu;
+                    out_row[x] = px;
+                    alpha_and &= px;
+                }
+            }
+        }
+        translucent = (alpha_and & 0xff000000u) != 0xff000000u;
+        if (alpha)
+            *alpha = translucent;
+        return true;
+    }
+
+    // Fast path 2: 16-bit RGB565 (0xf800, 0x07e0, 0x001f, amask == 0)
+    if (t.bpp == 16 && rm == 0xf800u && gm == 0x07e0u && bm == 0x001fu && t.amask == 0u) {
+        static constexpr uint8_t lut5[32] = {
+            0,   8,   16,  24,  32,  41,  49,  57,  65,  74,  82,  90,  98,  106, 115, 123,
+            131, 139, 148, 156, 164, 172, 180, 189, 197, 205, 213, 222, 230, 238, 246, 255};
+        static constexpr uint8_t lut6[64] = {
+            0,   4,   8,   12,  16,  20,  24,  28,  32,  36,  40,  44,  48,  52,  56,  60,
+            64,  68,  72,  76,  80,  85,  89,  93,  97,  101, 105, 109, 113, 117, 121, 125,
+            129, 133, 137, 141, 145, 149, 153, 157, 161, 165, 170, 174, 178, 182, 186, 190,
+            194, 198, 202, 206, 210, 214, 218, 222, 226, 230, 234, 238, 242, 246, 250, 255};
+        if (!has_ck) {
+            for (int y = 0; y < h; ++y) {
+                const uint16_t *src_row =
+                    reinterpret_cast<const uint16_t *>(base + size_t(y) * t.pitch);
+                uint32_t *out_row = dst32 + size_t(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t raw = src_row[x];
+                    out_row[x] = uint32_t(lut5[(raw >> 11) & 0x1fu]) |
+                                 (uint32_t(lut6[(raw >> 5) & 0x3fu]) << 8) |
+                                 (uint32_t(lut5[raw & 0x1fu]) << 16) | 0xff000000u;
+                }
+            }
+        } else {
+            uint32_t alpha_and = 0xff000000u;
+            for (int y = 0; y < h; ++y) {
+                const uint16_t *src_row =
+                    reinterpret_cast<const uint16_t *>(base + size_t(y) * t.pitch);
+                uint32_t *out_row = dst32 + size_t(y) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t raw = src_row[x];
+                    uint32_t px = uint32_t(lut5[(raw >> 11) & 0x1fu]) |
+                                  (uint32_t(lut6[(raw >> 5) & 0x3fu]) << 8) |
+                                  (uint32_t(lut5[raw & 0x1fu]) << 16) | 0xff000000u;
+                    if (raw >= ck_lo && raw <= ck_hi)
+                        px &= 0x00ffffffu;
+                    out_row[x] = px;
+                    alpha_and &= px;
+                }
+            }
+            translucent = (alpha_and & 0xff000000u) != 0xff000000u;
+        }
+        if (alpha)
+            *alpha = translucent;
+        return true;
+    }
+
+    // Fast path 3: 8-bit palettized
+    if (t.bpp == 8 && t.amask == 0u) {
+        uint32_t pal_rgba[256];
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint32_t c = t.palette ? t.palette[i] : i * 0x010101u;
+            const uint32_t a = (has_ck && i >= ck_lo && i <= ck_hi) ? 0u : 0xff000000u;
+            pal_rgba[i] = ((c >> 16) & 0xffu) | (c & 0xff00u) | ((c & 0xffu) << 16) | a;
+        }
+        uint32_t alpha_and = 0xff000000u;
+        for (int y = 0; y < h; ++y) {
+            const uint8_t *src_row = base + size_t(y) * t.pitch;
+            uint32_t *out_row = dst32 + size_t(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const uint32_t px = pal_rgba[src_row[x]];
+                out_row[x] = px;
+                alpha_and &= px;
+            }
+        }
+        translucent = (alpha_and & 0xff000000u) != 0xff000000u;
+        if (alpha)
+            *alpha = translucent;
+        return true;
+    }
+
+    // General fallback for arbitrary channel masks
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint32_t raw = texture_raw(base + size_t(y) * t.pitch, x, t.bpp);
+            uint8_t *out = rgba.data() + (size_t(y) * w + x) * 4;
             if (t.bpp == 8) {
                 const uint32_t c = t.palette ? t.palette[raw] : raw * 0x010101;
                 out[0] = c >> 16;
@@ -63,7 +183,7 @@ inline bool texture_decode_rgba(const HostD3DTexture &t, std::vector<uint8_t> &r
                 out[2] = texture_channel(raw, bm);
             }
             out[3] = t.amask ? texture_channel(raw, t.amask) : 255;
-            if (t.has_colorkey && raw >= t.colorkey_lo && raw <= t.colorkey_hi)
+            if (has_ck && raw >= ck_lo && raw <= ck_hi)
                 out[3] = 0;
             translucent |= out[3] != 255;
         }

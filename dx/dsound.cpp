@@ -451,6 +451,8 @@ std::vector<uint32_t> &announced() {
 }
 
 void announce_once(const ComObj *b, uint32_t from) {
+    if (!audio_trace_budget() && announced().size() >= 4)
+        return;
     for (uint32_t id : announced())
         if (id == b->id)
             return;
@@ -1065,12 +1067,25 @@ void Buffer_Unlock(X86 *c) {
         return;
     }
 
-    // Not a stream: a buffer that is playing has to hear what was just written
-    // into it, and the only way to say so is to submit it again. From the live
-    // cursor, not from the last one anybody asked about - the writer never
-    // calls GetCurrentPosition, so a stale cursor restarts the sound at the
-    // top of the buffer every time.
-    b->play_cursor = live_position(b);
+    // For a playing one-shot buffer (!b->looping), if the guest just zero-filled
+    // the tail half of the buffer ahead of the play cursor (as TSoundStream::Stream
+    // does when a short sound effect finishes), update in-place or skip re-submitting
+    // when the unlocked region is silent so the active voice is not re-allocated.
+    uint32_t cur_pos = live_position(b);
+    b->play_cursor = cur_pos;
+    if (!b->looping && len > 0 && off >= cur_pos && off + len <= b->buf_bytes &&
+        gm_fits(b->buf_pixels + off, len)) {
+        const uint8_t *p = (const uint8_t *)gm_ptr(b->buf_pixels + off);
+        const uint8_t zero_val = (b->bits == 8) ? 0x80u : 0x00u;
+        bool all_silent = true;
+        for (uint32_t i = 0; i < len; i += 64) {
+            if (p[i] != zero_val) { all_silent = false; break; }
+        }
+        if (all_silent) {
+            com_ret(c, DS_OK);
+            return;
+        }
+    }
     start_playback(b, b->play_cursor);
     if (NotifyRecord *n = notify_for(b->id)) {
         n->last = b->play_cursor;

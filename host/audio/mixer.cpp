@@ -116,6 +116,9 @@ struct Player {
     bool playing = false;
 };
 
+constexpr int32_t kFastPlayerSlots = 256;
+std::atomic<int64_t> g_atomic_played[kFastPlayerSlots]; // -1 when not playing
+
 std::mutex g_render_mutex;
 std::map<int32_t, Player> g_players; // render mutex
 double g_render_rate = 48000.0;      // render mutex, and read by the clock
@@ -132,11 +135,35 @@ float lanczos3(float x) {
     return 3.0f * sinf(px) * sinf(px / 3.0f) / (px * px);
 }
 
+struct LanczosTable {
+    float w[256][6];
+    LanczosTable() {
+        for (int phase = 0; phase < 256; ++phase) {
+            float frac = float(phase) * (1.0f / 256.0f);
+            for (int idx = 0; idx < 6; ++idx) {
+                int k = idx - 2;
+                w[phase][idx] = lanczos3(frac - float(k));
+            }
+        }
+    }
+};
+static const LanczosTable kLanczosLut;
+
 // One frame of a segment at fractional position `pos`, into `l`/`r`.
 inline void sample_at(const Segment &s, double pos, float *l, float *r) {
     const int n = int(s.frames());
     const int i = int(pos);
-    const float frac = float(pos - i);
+    const int phase = int((pos - double(i)) * 256.0) & 255;
+    const float *weights = kLanczosLut.w[phase];
+    const float *sl_ptr = s.l.data();
+    const float *sr_ptr = s.r.data();
+    if (i >= 2 && i + 3 < n) {
+        *l = sl_ptr[i - 2] * weights[0] + sl_ptr[i - 1] * weights[1] + sl_ptr[i] * weights[2] +
+             sl_ptr[i + 1] * weights[3] + sl_ptr[i + 2] * weights[4] + sl_ptr[i + 3] * weights[5];
+        *r = sr_ptr[i - 2] * weights[0] + sr_ptr[i - 1] * weights[1] + sr_ptr[i] * weights[2] +
+             sr_ptr[i + 1] * weights[3] + sr_ptr[i + 2] * weights[4] + sr_ptr[i + 3] * weights[5];
+        return;
+    }
     float sl = 0.0f, sr = 0.0f;
     for (int k = -2; k <= 3; ++k) {
         int j = i + k;
@@ -148,9 +175,9 @@ inline void sample_at(const Segment &s, double pos, float *l, float *r) {
             j = 0;
         else if (j >= n)
             j = n - 1;
-        const float w = lanczos3(frac - float(k));
-        sl += s.l[j] * w;
-        sr += s.r[j] * w;
+        const float w = weights[k + 2];
+        sl += sl_ptr[j] * w;
+        sr += sr_ptr[j] * w;
     }
     *l = sl;
     *r = sr;
@@ -193,6 +220,8 @@ void render_player(int32_t id, Player &p, float *left, float *right, uint32_t fr
             break; // the next segment starts at the carried-over position
         }
     }
+    if (id >= 0 && id < kFastPlayerSlots)
+        g_atomic_played[id].store(p.playing ? int64_t(p.played) : -1, std::memory_order_relaxed);
 }
 
 // The whole mix for one block, into deinterleaved buffers that arrive zeroed.
@@ -457,18 +486,22 @@ std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t
         return nullptr;
     auto s = std::make_shared<Segment>();
     s->rate = ch.rate ? ch.rate : ch.base_rate;
-    s->l.assign(frames, 0.0f);
-    s->r.assign(frames, 0.0f);
+    s->l.resize(frames);
+    s->r.resize(frames);
     uint32_t written = host_audio_decode_pcm(ch.pcm.data() + from, to - from, ch.bits, ch.channels,
                                              s->l.data(), s->r.data(), frames);
     float lg = 1.0f, rg = 1.0f;
     host_audio_pan_gains(ch.pan_mb, &lg, &rg);
-    for (uint32_t i = 0; i < written; ++i) {
-        s->l[i] *= lg;
-        s->r[i] *= rg;
+    if (lg != 1.0f || rg != 1.0f) {
+        for (uint32_t i = 0; i < written; ++i) {
+            s->l[i] *= lg;
+            s->r[i] *= rg;
+        }
     }
-    s->l.resize(written);
-    s->r.resize(written);
+    if (written != frames) {
+        s->l.resize(written);
+        s->r.resize(written);
+    }
     return written ? s : nullptr;
 }
 
@@ -559,6 +592,8 @@ void perform(const Job &job) {
             p.segments.push_back(job.whole);
         }
         p.playing = true;
+        if (job.id >= 0 && job.id < kFastPlayerSlots)
+            g_atomic_played[job.id].store(0, std::memory_order_relaxed);
     }
     // Once, for the first sound of the run: everything that decides whether it
     // is audible, in one line, so a silent run says which link is broken.
@@ -583,6 +618,10 @@ bool node_sample_time(int32_t id, uint64_t *out) {
     if (g_ops) {
         if (!g_ops->sample_time || !g_ops->sample_time(id, &frames))
             return false;
+    } else if (id >= 0 && id < kFastPlayerSlots) {
+        frames = g_atomic_played[id].load(std::memory_order_relaxed);
+        if (frames < 0)
+            return false;
     } else {
         std::lock_guard<std::mutex> render(g_render_mutex);
         auto it = g_players.find(id);
@@ -597,6 +636,8 @@ bool node_sample_time(int32_t id, uint64_t *out) {
 // Render mutex must not be held; stops the player and forgets its queue.
 void player_stop(int32_t id) {
     std::lock_guard<std::mutex> render(g_render_mutex);
+    if (id >= 0 && id < kFastPlayerSlots)
+        g_atomic_played[id].store(-1, std::memory_order_relaxed);
     auto it = g_players.find(id);
     if (it == g_players.end())
         return;
@@ -822,7 +863,8 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
     bool have_head = ring_playing && ring_frames && node_sample_time(id, &node_frames);
 
     bool schedule_ring = false;
-    std::shared_ptr<Segment> ring, head;
+    uint32_t sched_from_frame = 0;
+    std::shared_ptr<Segment> ring;
     uint32_t accepted = 0;
     float volume = 1.0f;
     {
@@ -863,11 +905,8 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
                 return 0;
             channel->ring->loop = true;
             channel->ring_from_frame = from / frame;
-            channel->ring_head_frames = from ? (total - from) / frame : 0;
-            // The rest of the current lap, played once before the loop takes
-            // over at the top.
-            if (from)
-                head = make_segment(*channel, from, total);
+            channel->ring_head_frames = 0;
+            sched_from_frame = channel->ring_from_frame;
 
             ++channel->generation;
             channel->ring_mode = true;
@@ -1002,14 +1041,9 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
             std::lock_guard<std::mutex> render(g_render_mutex);
             Player &p = g_players[id];
             p.segments.clear();
-            p.pos = 0;
+            p.pos = (double)sched_from_frame;
             p.played = 0;
             p.volume = volume;
-            if (head) {
-                head->loop = false;
-                head->completion = 0;
-                p.segments.push_back(head);
-            }
             p.segments.push_back(ring);
             p.playing = true;
         }
@@ -1407,21 +1441,23 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
         return;
     std::lock_guard<std::mutex> api(g_api_mutex);
 
-    // The loudest sample in what is being submitted. The game streams its
-    // music by playing a looping buffer of silence and refilling it, so the
-    // moment that buffer stops being silent is the moment the music should
-    // start.
-    double peak = 0.0;
-    {
+    // Only looping buffers need silence-to-sound transition detection unless tracing.
+    double peak = 0.5;
+    if (p->loop != 0 || trace_on()) {
+        peak = 0.0;
         const uint8_t *pcm = (const uint8_t *)p->pcm;
         int bits = p->bits == 8 ? 8 : 16;
         uint32_t step = bits == 8 ? 1u : 2u;
+        const bool want_exact = trace_on();
         for (uint32_t i = 0; i + step <= p->bytes; i += step) {
             double v = bits == 8 ? (double)pcm[i] - 128.0
                                  : (double)(int16_t)(uint16_t)(pcm[i] | (pcm[i + 1] << 8));
             double a = (v < 0 ? -v : v) / (bits == 8 ? 128.0 : 32768.0);
-            if (a > peak)
+            if (a > peak) {
                 peak = a;
+                if (!want_exact && peak > 0.001)
+                    break;
+            }
         }
     }
 
@@ -1472,14 +1508,17 @@ extern "C" void host_audio_stop(int32_t id) {
     std::lock_guard<std::mutex> api(g_api_mutex);
     uint64_t sample_time = 0;
     bool have_time = false;
+    bool was_playing = false;
     {
         DataLock held;
         Channel *channel = channel_for(id, false);
         if (!channel)
             return;
+        was_playing = channel->playing;
     }
     // Read where it reached before stopping it, and do both without the lock.
-    have_time = node_sample_time(id, &sample_time);
+    if (was_playing)
+        have_time = node_sample_time(id, &sample_time);
     {
         DataLock held;
         Channel *channel = channel_for(id, false);
@@ -1500,7 +1539,9 @@ extern "C" void host_audio_stop(int32_t id) {
             g_ops->stop(id, 0);
         return;
     }
-    player_stop(id);
+    if (was_playing || (id >= 0 && id < kFastPlayerSlots &&
+                        g_atomic_played[id].load(std::memory_order_relaxed) >= 0))
+        player_stop(id);
 }
 
 extern "C" void host_audio_set_volume(int32_t id, int32_t volume) {

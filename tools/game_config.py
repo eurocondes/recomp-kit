@@ -4,12 +4,47 @@ This module is the only place that knows the schema. Python 3.9 has no
 tomllib, so the pinned tomli is the fallback."""
 
 from pathlib import Path
+import ast
 import re
 
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11
-    import tomli as tomllib
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        class _MiniToml:
+            @staticmethod
+            def load(fh):
+                text = fh.read().decode("utf-8")
+                root = {}
+                cur = root
+                lines = text.splitlines()
+                i = 0
+                while i < len(lines):
+                    raw = lines[i].split("#", 1)[0].strip()
+                    i += 1
+                    if not raw:
+                        continue
+                    if raw.startswith("[") and raw.endswith("]"):
+                        sec = raw[1:-1].strip()
+                        cur = root
+                        for part in sec.split("."):
+                            cur = cur.setdefault(part, {})
+                        continue
+                    if "=" in raw:
+                        k, v = raw.split("=", 1)
+                        k, v = k.strip(), v.strip()
+                        while v.startswith("[") and not v.endswith("]") and i < len(lines):
+                            nxt = lines[i].split("#", 1)[0].strip()
+                            v += " " + nxt
+                            i += 1
+                        if v in ("true", "false"):
+                            cur[k] = (v == "true")
+                        else:
+                            cur[k] = ast.literal_eval(v)
+                return root
+        tomllib = _MiniToml()
 
 REQUIRED_GAME_KEYS = ("id", "name", "app_name", "bundle_id", "executable", "sha256",
                       "image_base", "entry_point", "guest_root", "developer_exe")

@@ -107,6 +107,15 @@ class FakeDevice final : public Device {
     struct Buf {
         std::vector<uint8_t> bytes;
     };
+    struct PipeInfo {
+        std::string shader;
+        RenderState state;
+        bool is_compute = false;
+    };
+    struct BoundBuffer {
+        Buffer buf;
+        uint64_t offset = 0;
+    };
     struct Cmd {
         bool committed = false;
         int draws = 0, dispatches = 0;
@@ -114,6 +123,16 @@ class FakeDevice final : public Device {
         std::function<void()> deferred_present;
         RenderPass pass;
         bool in_pass = false;
+        Pipeline pipeline;
+        DepthState depth_state;
+        Cull cull_mode = Cull::None;
+        Viewport viewport{0, 0, 0, 0, 0.0, 1.0};
+        bool viewport_set = false;
+        BoundBuffer vertex_buffers[4];
+        BoundBuffer stage_buffers[3][4];
+        std::vector<uint8_t> stage_bytes[3][4];
+        Texture stage_textures[3][4];
+        SamplerState stage_samplers[3][4];
     };
     struct Chain {
         int w, h;
@@ -130,6 +149,7 @@ class FakeDevice final : public Device {
     std::map<uint64_t, Chain> swapchains_;
     std::map<std::string, std::map<uint64_t, Pipeline>> render_pipelines_;
     std::map<std::string, Pipeline> compute_pipelines_;
+    std::map<uint64_t, PipeInfo> pipeline_info_;
     std::vector<uint64_t> committed_order_;
     double clock_ = 0;
     int fail_allocations_ = 0;
